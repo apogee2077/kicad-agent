@@ -83,8 +83,14 @@ def do_design() -> None:
         print("没有输入，已取消。")
         return
     print("\n正在调用模型，可能需要 1~3 分钟，请稍候……")
-    run(["agent.py", "design", req, "--provider", "openai"])
-    print("\n产物在 out/ 目录：design.json、design.kicad_sch")
+    rc = run(["agent.py", "design", req, "--provider", "openai"])
+    if rc == 0:
+        print("\n产物在 out/ 目录：design.json、design.kicad_sch")
+    else:
+        # 失败时 agent.py 会直接退出，_finish 根本没跑，out/ 里还是上一次的产物。
+        # 这里如果照样打印"产物在 out/"，会让人打开上一块板子的图。
+        print(f"\n[!] 本次生成失败（退出码 {rc}），out/ 里没有新产物，"
+              "不要打开旧的 design.kicad_sch，那是上一次的设计。")
 
 
 def do_revise() -> None:
@@ -121,7 +127,7 @@ MENU = [
     ("2", "工具自检（检查三个工具函数是否正常）    [无需密钥]", do_tool_selftest),
     ("3", "一句话生成电路板                      [需要密钥]", do_design),
     ("4", "修改已有设计（如把 LED 换红色）        [需要密钥]", do_revise),
-    ("5", "校验设计文件（引脚/短路/漏接）          [无需密钥]", do_check),
+    ("5", "校验设计文件（引脚/短路/漏接/地脚归属）  [无需密钥]", do_check),
     ("6", "打开 samples 目录看现成的原理图        [无需密钥]", do_open_samples),
 ]
 

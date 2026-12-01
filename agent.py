@@ -24,17 +24,24 @@ import json
 import sys
 from pathlib import Path
 
+import erc as erc_check
+from assertions import check_assertions
 from blocks import expand_circuit_blocks
-from catalog import allowed_pairs
+from coverage import complete_pins
 from generate import main as generate_main
 from pipeline import (build_bom_request, build_connection_request,
                       build_revise_request, extract_json, parse_bom,
                       parse_connections)
 from providers import make_provider
-from schema import BomStage, Design, ConnectionStage, merge_stages
+from schema import BomStage, ConnectionStage, Design, merge_stages
+from symbol_lib import load_symbol
 from validate_design import check_design, format_feedback
 
-MAX_RETRIES = 4      # 实测：模型每次重试都在收敛，2 次不够
+# 最多重试 4 次（共 5 次请求）。
+# 注意：重试只对「格式/结构类」错误有效——这类错误每轮都在收敛。
+# 概念性错误（例如把去耦电容单独建网）靠重试本身收敛不了，
+# 真正起作用的是 v3 加的六道关卡 + 有具体修法的报错措辞。
+MAX_RETRIES = 4
 
 
 # ---------------------------------------------------------------- 反馈闭环
@@ -65,54 +72,122 @@ def call_with_retry(provider, step: str, system: str, user: str, parser):
 
 
 def parse_bom_checked(text: str) -> BomStage:
-    """解析 BOM，并检查所有符号都在白名单内。"""
+    """解析 BOM，并向符号库求证每个符号真实存在。
+
+    旧版拿 catalog.py 的 16 项白名单当门禁。那等于把"世界有多大"写死在代码里：
+    需求一旦超出清单，模型就只能**强行替换**（要 Arduino 却给 ESP32），
+    而且从错误信息里看不出这是被清单逼的。
+
+    现在改为向库求证：只要 KiCad 符号库里真有这个符号就接受，任意器件都行。
+    查不到时，`symbol_lib._find_raw` 的报错会列出该库里的真实符号名，
+    模型下一轮就能改对——这才是可收敛的反馈。
+    """
     bom = parse_bom(text)
-    allowed = allowed_pairs()
-    bad = [f"{i.ref}({i.lib}:{i.symbol})" for i in bom.bom
-           if (i.lib, i.symbol) not in allowed]
+    bad: list[str] = []
+    for item in bom.bom:
+        try:
+            load_symbol(item.lib, item.symbol)
+        except Exception as exc:  # noqa: BLE001 - 库不存在/符号不存在都要报
+            bad.append(f"{item.ref}（{item.lib}:{item.symbol}）-> {exc}")
     if bad:
         raise ValueError(
-            f"使用了白名单外的符号: {bad}。"
-            "请只从「可用符号」表中选取，库名和符号名都要逐字一致。"
+            "以下符号在 KiCad 符号库里找不到（库名与符号名都要逐字一致）：\n"
+            + "\n".join(f"- {b}" for b in bad[:8])
+            + "\n请改用库里真实存在的符号；候选符号见「可用符号」一节。"
         )
     return bom
 
 
-def make_connection_parser(bom: BomStage):
-    """构造步骤 03 的解析器：解析 -> 合并 -> 电气校验，不合格就抛错触发重试。
+def make_connection_parser(bom: BomStage, *, use_erc: bool = True, verbose: bool = False):
+    """构造步骤 03 的解析器：解析 -> 积木 -> 补全 -> 校验 -> 断言 -> ERC。
 
     这是「把校验提前」的关键。以前 validate_design 跑在生成原理图之后，
     模型永远看不到自己的电气错误（例如四颗 LED 阳极全部悬空），
     于是一份根本不能工作的设计也能一路跑到出图。
+
+    现在的顺序是有讲究的：
+      1. 积木展开 —— 先把"程序负责的拓扑"摊开
+      2. 覆盖率补全 —— 把"枚举"从模型手里收走（见 coverage.py）
+      3. 语法+语义校验 —— 引脚存在性/重复/漏接/地脚归属（validate_design + pin_rules）
+      4. 断言验证 —— 模型自己声明的功能不变量（assertions.py）
+      5. ERC —— KiCad 自带的电气裁判，覆盖所有器件（erc.py）
+    每一层都只判一类事，失败就带证据回灌重试。
     """
 
     def parse_and_check(text: str):
         conn = parse_connections(text)
         # 先把积木展开成真实元件与网络，再校验 —— 校验的是「最终电路」
         bom_expanded, conn_expanded = expand_circuit_blocks(bom, conn)
+
+        # 覆盖率：模型没提到的引脚由程序按规则补齐（电源脚例外，见 coverage.py）
+        conn_expanded, coverage = complete_pins(bom_expanded, conn_expanded)
+
         design = merge_stages(bom_expanded, conn_expanded)
-        errors, _warnings, _stats = check_design(
-            design.model_dump(exclude_none=True), strict=True
-        )
-        if errors:
-            raise ValueError(
-                "电气校验未通过，请修正后重新输出：\n" + format_feedback(errors)
-            )
+        data = design.model_dump(exclude_none=True)
+
+        errors, _warnings, _stats = check_design(data, strict=True)
+        if coverage.blocking:
+            errors = [*coverage.blocking, *errors]
+        broken = check_assertions(data)
+
+        # 一次回灌「所有层」的错误，而不是一层一层卡。
+        # 实测：只报第一层会导致打地鼠——第 2 轮修 schema、第 3 轮修断言、
+        # 第 4 轮又冒出电气问题，5 次重试全耗在来回切换上。
+        if errors or broken:
+            message = ""
+            if errors:
+                message += "电气校验未通过：\n" + format_feedback(errors) + "\n\n"
+            if broken:
+                message += "断言未满足：\n" + format_feedback(broken) + "\n\n"
+            message += "请把上面所有问题一次性改完再输出（接线错了改接线，断言写错了改断言）。"
+            raise ValueError(message)
+
+        if use_erc:
+            try:
+                violations = erc_check.erc_for_design(data)
+            except Exception as exc:  # noqa: BLE001 - ERC 自身故障不该伪装成设计错误
+                print(f"  [ERC 跳过] {exc}", file=sys.stderr)
+                violations = []
+            if violations:
+                raise ValueError(
+                    "KiCad ERC 报出电气违规，请修正后重新输出：\n"
+                    + format_feedback(violations)
+                )
+
+        if verbose:
+            print(f"  [覆盖率] {coverage.summary()}")
         return bom_expanded, conn_expanded
 
     return parse_and_check
 
 
-def parse_design(text: str) -> Design:
-    """步骤 05 用：解析完整设计，并做同样的电气校验。"""
+def parse_design(text: str, *, use_erc: bool = True) -> Design:
+    """步骤 05 用：解析完整设计，并做同样的校验。"""
     design = Design.model_validate(json.loads(extract_json(text)))
-    errors, _warnings, _stats = check_design(
-        design.model_dump(exclude_none=True), strict=True
-    )
+    data = design.model_dump(exclude_none=True)
+
+    errors, _warnings, _stats = check_design(data, strict=True)
     if errors:
         raise ValueError(
             "电气校验未通过，请修正后重新输出：\n" + format_feedback(errors)
         )
+
+    broken = check_assertions(data)
+    if broken:
+        raise ValueError(
+            "断言未满足，请修正接线或修正断言后重新输出：\n" + format_feedback(broken)
+        )
+
+    if use_erc:
+        try:
+            violations = erc_check.erc_for_design(data)
+        except Exception as exc:  # noqa: BLE001 - ERC 自身故障不该伪装成设计错误
+            print(f"  [ERC 跳过] {exc}", file=sys.stderr)
+            violations = []
+        if violations:
+            raise ValueError(
+                "KiCad ERC 报出电气违规，请修正后重新输出：\n" + format_feedback(violations)
+            )
     return design
 
 
@@ -151,12 +226,21 @@ def cmd_design(args: argparse.Namespace) -> int:
     print(f"得到 {len(bom.bom)} 个器件：")
     for item in bom.bom:
         print(f"  {item.ref:5s} {item.lib}:{item.symbol:22s} {item.value}")
+    if bom.unmatched:
+        print(f"\n⚠ 模型自述做不到 {len(bom.unmatched)} 项（不影响继续，但结论要用）：")
+        for line in bom.unmatched:
+            print(f"  - {line}")
 
     print("\n===== 03 BOM + 真实引脚表 -> 连接关系 =====")
     sys_c, usr_c = build_connection_request(requirement, bom)
     print(f"（提示词长度 {len(usr_c)} 字符，含 {len(bom.bom)} 个器件的真实引脚表）")
-    bom_final, conn = call_with_retry(provider, "connections", sys_c, usr_c,
-                                      make_connection_parser(bom))
+    use_erc = not getattr(args, "no_erc", False) and erc_check.available()
+    if not use_erc:
+        print("（ERC 已跳过）")
+    bom_final, conn = call_with_retry(
+        provider, "connections", sys_c, usr_c,
+        make_connection_parser(bom, use_erc=use_erc, verbose=True),
+    )
     print(f"得到 {len(conn.nets)} 个网络、{len(conn.no_connect)} 个悬空引脚、"
           f"{len(conn.erc_power_flags)} 个电源标志网络")
     if conn.circuit_blocks:
@@ -178,7 +262,11 @@ def cmd_revise(args: argparse.Namespace) -> int:
 
     print("===== 05 交互修正 =====")
     sys_r, usr_r = build_revise_request(current, args.instruction)
-    design = call_with_retry(provider, "revise", sys_r, usr_r, parse_design)
+    use_erc = not getattr(args, "no_erc", False) and erc_check.available()
+    design = call_with_retry(
+        provider, "revise", sys_r, usr_r,
+        lambda text: parse_design(text, use_erc=use_erc),
+    )
 
     save = Path(args.save) if args.save else current_path.with_name(
         current_path.stem + "_revised.json"
@@ -203,6 +291,8 @@ def main(argv: list[str] | None = None) -> int:
     p_design.add_argument("--provider", default="auto", choices=["auto", "fixture", "openai"])
     p_design.add_argument("--save", help="设计 JSON 输出路径")
     p_design.add_argument("--sch", help="原理图输出路径")
+    p_design.add_argument("--no-erc", action="store_true",
+                          help="跳过 KiCad ERC（调试用，正常应保持开启）")
     p_design.set_defaults(func=cmd_design)
 
     p_revise = sub.add_parser("revise", help="按要求修改已有设计")
@@ -211,6 +301,8 @@ def main(argv: list[str] | None = None) -> int:
     p_revise.add_argument("--provider", default="auto", choices=["auto", "fixture", "openai"])
     p_revise.add_argument("--save", help="输出路径")
     p_revise.add_argument("--sch", help="原理图输出路径")
+    p_revise.add_argument("--no-erc", action="store_true",
+                          help="跳过 KiCad ERC（调试用）")
     p_revise.set_defaults(func=cmd_revise)
 
     p_check = sub.add_parser("check", help="只做结构校验")

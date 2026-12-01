@@ -1,0 +1,112 @@
+"""erc.py — 把 KiCad 自带的 ERC 拉进闭环，当作电气裁判。
+
+为什么要用 ERC 而不是继续手写规则
+--------------------------------
+手写规则的问题是「只覆盖你想得到的」：引脚重复、漏接、地脚接错网，都是
+先出过事故才补上的。而 ERC 是 KiCad 自带的、针对**所有**器件的电气规则
+检查器，它一次覆盖悬空引脚、电源未驱动、多个电源输出冲突、引脚类型不兼容
+等等——这些知识本来就不该由我们重新实现一遍。
+
+关键事实：`erc` 在代码里**从来没有被调用过**。`out/light_alarm-erc.json`
+是当初手工跑的一次性报告。也就是说校验链条上一直缺这一环，只是没人发现。
+
+实测基线（KiCad 10.0.6）
+------------------------
+已知能用的两块板子，`--severity-error` 下都是 **0 条违规**：
+
+    out/light_alarm.kicad_sch  -> 发现 0 条违规项
+    out/design.kicad_sch       -> 发现 0 条违规项
+
+所以它可以安全地当作门禁：好设计不会被误杀。
+
+边界
+----
+ERC 判的是**电气合法性**，不是**功能正确性**。它不会告诉你"LED 该串电阻"，
+也不会知道"GND 脚接到 +3V3"是错的（对 ERC 来说那只是一个有驱动的网络）。
+前者靠断言，后者靠 pin_rules。三者互补，谁都替代不了谁。
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+
+from kicad_env import KiCadNotFound, kicad_cli
+
+__all__ = ["available", "run_erc", "erc_for_design"]
+
+#: 单次 ERC 的超时（秒）。大板的 ERC 会比小板慢，但一般远小于这个值。
+TIMEOUT = 180
+
+
+def available() -> bool:
+    """KiCad 命令行是否可用（离线 fixture 模式下也能用，只要装了 KiCad）。"""
+    try:
+        kicad_cli()
+    except KiCadNotFound:
+        return False
+    return True
+
+
+def _violation_text(violation: dict) -> str:
+    """把一条 violation 压成一行可读文本。"""
+    kind = violation.get("type") or "erc"
+    desc = (violation.get("description") or "").strip()
+    items = [
+        (item.get("description") or "").strip()
+        for item in (violation.get("items") or [])
+        if (item.get("description") or "").strip()
+    ]
+    where = "、".join(items[:3])
+    if len(items) > 3:
+        where += f" 等 {len(items)} 处"
+    return f"[{kind}] {desc}" + (f"（{where}）" if where else "")
+
+
+def run_erc(sch_path: str | Path) -> list[str]:
+    """对一张原理图跑 ERC，返回 error 级违规的可读列表。
+
+    调用失败（KiCad 缺失、文件读不了）时抛 RuntimeError —— 因为「跑不了 ERC」
+    和「ERC 通过」是两件事，不能混为一谈。
+    """
+    sch = Path(sch_path)
+    if not sch.is_file():
+        raise RuntimeError(f"ERC 输入文件不存在: {sch}")
+
+    with tempfile.TemporaryDirectory(prefix="kicad_erc_") as tmp:
+        report = Path(tmp) / "erc.json"
+        proc = subprocess.run(
+            [
+                str(kicad_cli()), "sch", "erc",
+                "--format", "json",
+                "--severity-error",       # 只要 error；warning 是缺库之类的噪声
+                "-o", str(report),
+                str(sch),
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=TIMEOUT,
+        )
+        if not report.is_file():
+            raise RuntimeError(
+                f"ERC 未生成报告 rc={proc.returncode}：{(proc.stderr or proc.stdout or '')[-800:]}"
+            )
+        data = json.loads(report.read_text(encoding="utf-8"))
+
+    out: list[str] = []
+    for sheet in data.get("sheets") or []:
+        for violation in sheet.get("violations") or []:
+            if (violation.get("severity") or "").lower() == "error":
+                out.append(_violation_text(violation))
+    return out
+
+
+def erc_for_design(design: dict) -> list[str]:
+    """把设计写成临时原理图并跑 ERC。返回 error 级违规列表（空 = 通过）。"""
+    from sch_writer import build_schematic
+
+    with tempfile.TemporaryDirectory(prefix="kicad_erc_design_") as tmp:
+        sch, _warnings = build_schematic(design)
+        path = Path(tmp) / "erc_input.kicad_sch"
+        path.write_text(sch.to_sexpr(), encoding="utf-8")
+        return run_erc(path)

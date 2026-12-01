@@ -80,6 +80,13 @@ class BomStage(BaseModel):
         default_factory=dict,
         description="按功能分块，键是块名，值是位号列表（用于原理图排版）",
     )
+    unmatched: list[str] = Field(
+        default_factory=list,
+        description=(
+            "模型自述**无法满足**的需求点。做不了就说做不了，"
+            "比默默交一块不算数的板子有用。"
+        ),
+    )
 
     @field_validator("bom")
     @classmethod
@@ -118,6 +125,14 @@ class ConnectionStage(BaseModel):
         default_factory=list,
         description="需要加 PWR_FLAG 的网络（有电源输入脚却没有电源输出驱动的网络）",
     )
+    assertions: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description=(
+            "模型自己声明的不变量（见 assertions.py）："
+            '例如 {"kind":"series","from":"U1.10","through":"R1","to":"D1.2"}。'
+            "声明后由代码验证，用来补『电路合法但功能不对』的空档。"
+        ),
+    )
 
     @field_validator("circuit_blocks")
     @classmethod
@@ -135,6 +150,16 @@ class ConnectionStage(BaseModel):
         for node in v:
             if not _NODE_RE.match(node):
                 raise ValueError(f"no_connect 格式非法: {node!r}")
+        return v
+
+    @field_validator("assertions")
+    @classmethod
+    def _check_assertions(cls, v: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        for index, call in enumerate(v, start=1):
+            if not isinstance(call, dict):
+                raise ValueError(f"assertions[{index}] 必须是对象")
+            if not call.get("kind"):
+                raise ValueError(f"assertions[{index}] 缺少 kind 字段")
         return v
 
     @model_validator(mode="after")
@@ -181,7 +206,9 @@ def merge_stages(bom: BomStage, conn: ConnectionStage) -> Design:
         params=bom.params,
         bom=bom.bom,
         blocks=bom.blocks,
+        unmatched=bom.unmatched,
         nets=conn.nets,
         no_connect=conn.no_connect,
         erc_power_flags=conn.erc_power_flags,
+        assertions=conn.assertions,
     )

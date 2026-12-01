@@ -18,10 +18,11 @@ import json
 import re
 from pathlib import Path
 
-from catalog import catalog_text
 from blocks import block_catalog_text
+from net_repair import normalize_raw_connections
 from schema import BomStage, ConnectionStage
 from symbol_lib import load_symbol, symbol_pins
+from symbol_search import candidates_markdown
 
 PROMPT_DIR = Path(__file__).parent / "prompts"
 
@@ -44,9 +45,17 @@ def render(template: str, **values: str) -> str:
 
 
 def build_bom_request(requirement: str) -> tuple[str, str]:
-    """步骤 02：自然语言 -> BOM。返回 (system, user)。"""
+    """步骤 02：自然语言 -> BOM。返回 (system, user)。
+
+    可用符号不再是写死的白名单，而是按需求从真实符号库里检索出来的候选
+    （见 symbol_search.py）。库才是事实来源，需求变了不用改代码。
+    """
     template = load_prompt("bom")
-    user = render(template, REQUIREMENT=requirement.strip(), CATALOG=catalog_text())
+    user = render(
+        template,
+        REQUIREMENT=requirement.strip(),
+        CATALOG=candidates_markdown(requirement),
+    )
     system = "你是资深硬件工程师。你只输出严格合法的 JSON，不输出任何多余文字。"
     return system, user
 
@@ -146,4 +155,12 @@ def parse_bom(text: str) -> BomStage:
 
 
 def parse_connections(text: str) -> ConnectionStage:
-    return ConnectionStage.model_validate(json.loads(extract_json(text)))
+    """解析步骤 03 的输出。
+
+    注意这里比 `parse_bom` 多一步：先在**原始 dict** 上做网络别名归一化
+    （见 net_repair.py）。因为 `Net` 校验器看到 nodes 里有网络名会直接抛格式错误，
+    必须在 pydantic 之前把这些机械性歧义消化掉。
+    """
+    payload = json.loads(extract_json(text))
+    payload = normalize_raw_connections(payload)
+    return ConnectionStage.model_validate(payload)

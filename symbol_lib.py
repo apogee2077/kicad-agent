@@ -33,13 +33,21 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
+from typing import NamedTuple
 
 from kiutils.symbol import SymbolLib
 from kiutils.utils import sexpr
 
 from kicad_env import kicad_symbols
 
-__all__ = ["load_library", "load_symbol", "symbol_pins", "symbol_pins_by_unit"]
+__all__ = [
+    "PinInfo",
+    "load_library",
+    "load_symbol",
+    "symbol_pin_details",
+    "symbol_pins",
+    "symbol_pins_by_unit",
+]
 
 #: 派生符号需要从父符号继承的标量属性
 _INHERIT_ATTRS = (
@@ -132,6 +140,36 @@ def symbol_pins(sym) -> dict[str, str]:
     for unit in sym.units:
         for pin in unit.pins:
             pins[str(pin.number)] = pin.name
+    return pins
+
+
+class PinInfo(NamedTuple):
+    """一个引脚的完整事实：引脚号、引脚名、电气类型。
+
+    为什么要把电气类型也带出来
+    --------------------------
+    `symbol_pins()` 只返回 `{号: 名}`，把符号库里本来就有的
+    `electricalType`（power_in / power_out / passive / input ...）扔掉了。
+    没有这份信息，校验器只能判「这个引脚号存不存在」，
+    判不了「这个脚是电源脚，却接在了别处」。pin_rules.py 依赖它。
+    """
+
+    number: str
+    name: str
+    type: str
+
+
+def symbol_pin_details(sym) -> dict[str, PinInfo]:
+    """{引脚号: PinInfo}，跨所有 unit 合并。"""
+    pins: dict[str, PinInfo] = {}
+    for unit in sym.units:
+        for pin in unit.pins:
+            number = str(pin.number)
+            pins[number] = PinInfo(
+                number=number,
+                name=pin.name or "",
+                type=getattr(pin, "electricalType", "") or "",
+            )
     return pins
 
 

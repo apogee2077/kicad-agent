@@ -9,12 +9,26 @@
 5. 冲突：标了 no_connect 的引脚不能又接进网络
 6. 漏接：每个器件引脚要么接入网络，要么显式标 no_connect
    —— **严格模式下这是错误，不是警告**（v2 变更）
+7. 引脚语义：地脚必须同网、地脚不能接电源网、电源脚不能接地网
+   —— 规则实现在 `pin_rules.py`，利用引脚名判断（v3 新增）
 
-为什么「漏接」必须算错误
+为什么漏接必须算错误
 ------------------------
 早期版本把它当警告，结果模型产出的一份设计里四颗 LED 的阳极全悬空、
 整板没有稳压器，却一路跑到生成原理图。**电气上根本不成立的设计，
 不应该算"通过"。**
+
+为什么还要加第 7 项（v3）
+------------------------
+1~6 全是**语法**检查：引脚号存不存在、有没有重复、有没有遗漏。
+它们合起来仍然放过了一种设计——ESP32 的 4 个 GND 脚里，3 个接到 +3V3、
+1 个漏接。原因是三个脚号互不相同：不重复、不遗漏（改完 no_connect 后），
+于是"语法"上完全合法，但电路是短路的。
+
+这不是模型的偶发失误。实测第 4 次重试时校验器报过「U1.15 同时接在 +3V3
+和 GND」，模型据此**把它从 GND 里删掉**——一个能被抓到的错误，被重试
+循环改造成了抓不到的错误。所以校验器必须能从引脚名看出"这个脚是地脚"，
+否则做得越多，越容易把错误藏起来。
 
 用法
 ----
@@ -32,7 +46,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from symbol_lib import load_symbol, symbol_pins
+from pin_rules import check_pin_semantics
+from symbol_lib import PinInfo, load_symbol, symbol_pin_details, symbol_pins
 
 #: 回灌给模型时最多列出的错误条数，避免提示词爆炸
 MAX_FEEDBACK_ERRORS = 15
@@ -68,6 +83,7 @@ def check_design(data: dict, *, strict: bool = True) -> tuple[list[str], list[st
 
     # ---- 加载符号，拿到真实引脚表 ----
     pin_table: dict[str, dict[str, str]] = {}
+    pin_info: dict[str, dict[str, PinInfo]] = {}
     for ref, item in bom.items():
         lib, sym_name = item.get("lib"), item.get("symbol")
         if not lib or not sym_name:
@@ -82,6 +98,7 @@ def check_design(data: dict, *, strict: bool = True) -> tuple[list[str], list[st
         if not pins:
             errors.append(f"{ref}: 符号 {lib}:{sym_name} 展平后仍无引脚")
         pin_table[ref] = pins
+        pin_info[ref] = symbol_pin_details(sym)
 
     # ---- 网络检查 ----
     pin_owner: dict[tuple[str, str], str] = {}
@@ -92,6 +109,7 @@ def check_design(data: dict, *, strict: bool = True) -> tuple[list[str], list[st
             errors.append(f"网络名重复: {name} 出现 {count} 次")
 
     total_nodes = 0
+    short_hint = False
     for net in nets:
         net_name = net.get("name", "<未命名>")
         nodes = net.get("nodes") or []
@@ -115,6 +133,7 @@ def check_design(data: dict, *, strict: bool = True) -> tuple[list[str], list[st
                 continue
             key = (ref, pin)
             if key in pin_owner and pin_owner[key] != net_name:
+                short_hint = True
                 pin_name = pin_table[ref].get(pin, "")
                 hint = f"（引脚名 {pin_name}）" if pin_name else ""
                 errors.append(
@@ -122,6 +141,21 @@ def check_design(data: dict, *, strict: bool = True) -> tuple[list[str], list[st
                     f"一个引脚只能属于一个网络"
                 )
             pin_owner[key] = net_name
+
+    # 给「同一引脚属于两个网络」补一句通用修法。
+    # 实测模型的典型误区：想给 VCC 加去耦电容，就给电容单独建一个 *_BYPASS 网络，
+    # 结果同一个 VCC 脚同时出现在 +5V 和 VCC_BYPASS 里。它其实只是需要
+    # 把电容跨接在电源轨与 GND 之间——不需要独立网络。
+    # 这句提示放在错误列表末尾（而不是每条短路后面），避免重复刷屏。
+    if short_hint:
+        errors.append(
+            "修法提示：网络就是「连在一起的引脚集合」。要把某个引脚接到已有的线上，"
+            "就把它加进那个网络的 nodes，**不要新建一个镜像网络**"
+            "（实测常见写法：给排针建 ICSP_VCC / ICSP_SCK，或给电容建 VCC_BYPASS / POWER_FILTER，"
+            "结果同一个芯片引脚同时出现在两个网络里）。"
+            "去耦电容应直接跨接在电源网络与 GND 之间；"
+            "要做磁珠/电阻滤波，必须用一个元件把两个网络连起来。"
+        )
 
     # ---- no_connect 检查 ----
     nc_set: set[tuple[str, str]] = set()
@@ -140,6 +174,15 @@ def check_design(data: dict, *, strict: bool = True) -> tuple[list[str], list[st
         nc_set.add((ref, pin))
         if (ref, pin) in pin_owner:
             errors.append(f"冲突: {node} 既标 no_connect 又接入网络 {pin_owner[(ref, pin)]}")
+
+    # ---- 引脚语义检查：三条与具体电路无关的规则（见 pin_rules.py）----
+    # 放在漏接检查之前，是因为「地脚接到了电源网」比「某个脚忘了接」严重得多，
+    # 而回灌给模型的错误条数有上限（MAX_FEEDBACK_ERRORS），不能被后者挤掉。
+    placement: dict[tuple[str, str], str | None] = dict(pin_owner)
+    for key in nc_set:
+        placement.setdefault(key, None)
+    semantic_errors = check_pin_semantics(pin_info, placement)
+    errors.extend(semantic_errors)
 
     # ---- 漏接检查：严格模式下算错误 ----
     dangling: list[str] = []
@@ -160,6 +203,7 @@ def check_design(data: dict, *, strict: bool = True) -> tuple[list[str], list[st
         "no_connect": len(nc_set),
         "blocks": data.get("blocks") or {},
         "dangling": len(dangling),
+        "semantic": len(semantic_errors),
     }
     return errors, warnings, stats
 
