@@ -39,6 +39,9 @@
 [`docs/项目现状与材料索引.md`](docs/项目现状与材料索引.md)（材料状态与仓库同步范围）、
 [`docs/后续计划.md`](docs/后续计划.md)（接手步骤与验收条件）、`samples/`（成功与失败案例存档）。
 
+开源复用方案见 [`docs/GitHub开源复用调研.md`](docs/GitHub开源复用调研.md)：优先试用已有模块，
+在报告中记录来源、版本、许可和本项目改动。当前仍为调研阶段，未引入新的候选依赖或代码。
+
 截至 2026-12-08，已复核本机环境、6 个测试脚本和 fixture 设计/修正流程。
 这些结果验证程序链路；本轮未调用真实模型，不能据此推断复杂电路生成成功率。
 ERC 是原理图电气检查，PCB DRC 尚未实现，进阶挑战的验收口径仍需课程方确认。
@@ -416,7 +419,13 @@ KiCad 自带的 `bin/python.exe` 才**能** `import pcbnew`，PCB 相关必须�
 | 同上 | MIT | `unmatched` 字段（未识别意图单独上报，不静默丢弃） | `prompts/bom.md` 的 `unmatched` + `agent.py` 打印告警 |
 
 其余项目（[circuitron](https://github.com/IAGOVP/circuitron)、[ChatSCH](https://dl.acm.org/doi/10.1007/978-981-92-3441-7_32)、[Nature LLM-EDA 框架](https://www.nature.com/articles/s41598-026-75880-8) 等）仅作调研参考，未采用其代码。
-完整调研记录见 [`docs/提示词与架构调研.md`](docs/提示词与架构调研.md)。
+历史调研记录见 [`docs/提示词与架构调研.md`](docs/提示词与架构调研.md)。
+2026-12-08 的源码复核和接入方案见 [`docs/GitHub开源复用调研.md`](docs/GitHub开源复用调研.md)。
+
+上述“未采用代码”仅描述候选项目：本项目**已直接依赖 `kiutils==1.4.8`**
+（[上游](https://github.com/mvnmgrx/kiutils)，GPL-3.0），用于原理图读写。
+用户允许直接复用开源代码；后续拟先改造 Circuitron 的修正历史模块和 CircuitAgent 的少量积木，
+再评估 SKiDL 等库。实际接入时保留上游许可信息并同步更新报告，目前这些候选尚未集成。
 
 **为什么要借鉴它**：本项目实测两次让真实模型生成流水灯电路，模型两次都把 LED 与限流电阻接错（`GPIO—电阻—GND`、LED 阳极悬空），且三次重试仍复现 —— 这是概念性错误，靠反馈无法纠正。改用积木后，该段拓扑由代码保证，模型只需指定「哪个 GPIO 驱动什么颜色的 LED」。
 
