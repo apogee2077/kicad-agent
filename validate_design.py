@@ -42,10 +42,12 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
 
+from device_rules import check_reference_design
 from pin_rules import check_pin_semantics
 from symbol_lib import PinInfo, load_symbol, symbol_pin_details, symbol_pins
 
@@ -183,6 +185,25 @@ def check_design(data: dict, *, strict: bool = True) -> tuple[list[str], list[st
         placement.setdefault(key, None)
     semantic_errors = check_pin_semantics(pin_info, placement)
     errors.extend(semantic_errors)
+    errors.extend(check_reference_design(data, pin_table))
+
+    # 普通无源二端器件被旁路：即使模型没有主动声明 series，也应被检查。
+    checked_symbols = {"R", "R_Small", "C", "C_Small", "C_Polarized", "C_Polarized_Small",
+                       "L", "L_Small", "D", "D_Small", "D_Schottky", "D_Zener", "LED", "LED_Small"}
+    for ref, item in bom.items():
+        if item.get("lib") != "Device" or item.get("symbol") not in checked_symbols:
+            continue
+        pins = list(pin_table.get(ref, {}))
+        if len(pins) != 2:
+            continue
+        first, second = (pin_owner.get((ref, pin)) for pin in pins)
+        if first is None or second is None or first != second:
+            continue
+        message = (f"二端器件被短接: {ref}（{item.get('symbol')}）的 {pins[0]}/{pins[1]} "
+                   f"脚都在网络 {first}，器件被同一条导线旁路，请检查拓扑")
+        zero_ohm = item.get("symbol") in {"R", "R_Small"} and re.fullmatch(
+            r"0(?:\.0+)?\s*(?:r|ohm|Ω)?", str(item.get("value", "")).strip(), re.IGNORECASE)
+        (warnings if zero_ohm else errors).append(message)
 
     # ---- 漏接检查：严格模式下算错误 ----
     dangling: list[str] = []

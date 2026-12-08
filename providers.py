@@ -85,7 +85,8 @@ class OpenAICompatProvider:
     def client(self):
         if self._client is None:
             from openai import OpenAI
-            self._client = OpenAI(api_key=self.api_key, base_url=self.base_url)
+            self._client = OpenAI(api_key=self.api_key, base_url=self.base_url,
+                                  timeout=120.0, max_retries=1)
         return self._client
 
     def complete(self, system: str, user: str, *, step: str) -> str:
@@ -102,6 +103,9 @@ class OpenAICompatProvider:
 
 def make_provider(kind: str = "auto", **kwargs) -> Provider:
     """工厂。auto = 有 key 就真调，没有就离线。"""
+    if kind == "auto":
+        from dotenv import load_dotenv
+        load_dotenv()
     if kind == "fixture":
         return FixtureProvider(**kwargs)
     if kind == "openai":

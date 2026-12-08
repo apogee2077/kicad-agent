@@ -2,7 +2,7 @@
 
 > 自然语言 → BOM → 引脚级连接 → 真实 KiCad 原理图
 >
-> **当前阶段：中期研发 · v3 校验分层** —— 五步闭环已有成功样例，重点继续打磨连接生成、校验覆盖和实验记录。
+> **当前阶段：中期研发 · 引脚归属与独立功能契约** —— 继续打磨五步闭环，保留真实模型成功和失败的完整记录。
 
 ---
 
@@ -39,11 +39,28 @@
 [`docs/项目现状与材料索引.md`](docs/项目现状与材料索引.md)（材料状态与仓库同步范围）、
 [`docs/后续计划.md`](docs/后续计划.md)（接手步骤与验收条件）、`samples/`（成功与失败案例存档）。
 
-开源复用方案见 [`docs/GitHub开源复用调研.md`](docs/GitHub开源复用调研.md)：优先试用已有模块，
-在报告中记录来源、版本、许可和本项目改动。当前仍为调研阶段，未引入新的候选依赖或代码。
+开源复用记录见 [`docs/GitHub开源复用调研.md`](docs/GitHub开源复用调研.md)：已改造 Circuitron
+的修正历史结构（`correction_context.py`），保留 MIT 许可；其他候选尚未集成。
 
-截至 2026-12-08，已复核本机环境、6 个测试脚本和 fixture 设计/修正流程。
-这些结果验证程序链路；本轮未调用真实模型，不能据此推断复杂电路生成成功率。
+### 本轮可直接运行的 Arduino 参考任务
+
+```powershell
+.venv\Scripts\python.exe agent.py design "设计 ATmega328P-P 最小系统：外部稳压5V、16MHz晶振和负载电容、复位上拉与按键、VCC/AVCC及AREF去耦、Connector:AVR-ISP-6接口、四针UART接口。不需要USB转串口、稳压器或LED。" --provider openai --profile atmega328p_minimal
+# 将下面路径替换为上一条输出的本次运行路径
+.venv\Scripts\python.exe agent.py revise out/runs/<运行编号>/design.json "将复位上拉电阻R1从10k改为4.7k，其他内容不变" --provider openai
+```
+
+每次 design/revise 默认输出到独立的 `out/runs/<运行编号>/`，包含 `run.json`、
+每轮 `request.json` / `response.txt` / `result.json`、最终设计、原理图、网表和完整 ERC 报告。
+`--save` / `--sch` 可另指定输出路径。默认 ERC 无法执行时中止；只有显式 `--no-erc` 才跳过。
+模型使用 `pin_nets`（引脚 → 网络）输出，保存的设计仍为兼容旧文件的 `nets` 结构。
+
+`atmega328p_minimal` 是明确范围的参考契约，独立检查 ISP、时钟、复位、去耦和 UART；
+不会自动应用于其他拓扑。它不是仿真或硬件实测的替代品。
+
+2026-12-08 材料整理时已复核本机环境、6 个测试脚本和 fixture 设计/修正流程。
+后续编码阶段新增 16 个回归用例并完成 Arduino 真实生成与改值验收，详见报告第 4.5 节；
+fixture 结果只验证程序链路，少量真实运行也不能推断复杂电路生成成功率。
 ERC 是原理图电气检查，PCB DRC 尚未实现，进阶挑战的验收口径仍需课程方确认。
 
 ---
@@ -424,8 +441,11 @@ KiCad 自带的 `bin/python.exe` 才**能** `import pcbnew`，PCB 相关必须�
 
 上述“未采用代码”仅描述候选项目：本项目**已直接依赖 `kiutils==1.4.8`**
 （[上游](https://github.com/mvnmgrx/kiutils)，GPL-3.0），用于原理图读写。
-用户允许直接复用开源代码；后续拟先改造 Circuitron 的修正历史模块和 CircuitAgent 的少量积木，
-再评估 SKiDL 等库。实际接入时保留上游许可信息并同步更新报告，目前这些候选尚未集成。
+已改造 [Circuitron](https://github.com/Shaurya-Sethi/circuitron) 的 `CorrectionContext`，
+来源提交 `6e2be932deab505464b62e1981eec55c997e8859`，本地实现为 `correction_context.py`，
+许可见 [`third_party/Circuitron-LICENSE`](third_party/Circuitron-LICENSE)。
+移除了上游模型/代理依赖，改为当前校验反馈结构；重复错误只提示，实验落盘由 `run_log.py` 实现。
+CircuitAgent 积木、SKiDL 等仍为后续候选，未集成。
 
 **为什么要借鉴它**：本项目实测两次让真实模型生成流水灯电路，模型两次都把 LED 与限流电阻接错（`GPIO—电阻—GND`、LED 阳极悬空），且三次重试仍复现 —— 这是概念性错误，靠反馈无法纠正。改用积木后，该段拓扑由代码保证，模型只需指定「哪个 GPIO 驱动什么颜色的 LED」。
 

@@ -1,0 +1,10 @@
+{
+  "status": "failed",
+  "review_method": "MCU alternate-function check against datasheet; replay through new reference contract",
+  "findings": [
+    "参考契约 ISP MISO: J1.1 必须与 U1.18 同网；实际分别为 MISO / 未连接。请修正接线，不能仅修改断言",
+    "参考契约 ISP SCK: J1.3 必须与 U1.19 同网；实际分别为 SCK / 未连接。请修正接线，不能仅修改断言",
+    "参考契约 ISP MOSI: J1.4 必须与 U1.17 同网；实际分别为 MOSI / 未连接。请修正接线，不能仅修改断言"
+  ],
+  "note": "Original run.json preserves the historical generic-check result. This design was NOT accepted as functionally correct."
+}

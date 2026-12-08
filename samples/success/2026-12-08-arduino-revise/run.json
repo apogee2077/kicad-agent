@@ -1,0 +1,44 @@
+{
+  "command": "revise",
+  "request": "把复位上拉电阻 R1 从 10k 改为 4.7k。保持其他元件、全部网络连接、断言及 meta.validation_profile 不变。输出完整设计 JSON。",
+  "started_utc": "20261208T095432244839Z",
+  "provider": "openai",
+  "model": "qwen-plus",
+  "temperature": 0.0,
+  "code_commit": "8b0af386c8a07f269cedda65891a3f60b7521b70",
+  "working_tree_dirty": true,
+  "status": "passed",
+  "erc": "passed",
+  "attempts": [
+    {
+      "step": "revise",
+      "attempt": 1,
+      "status": "accepted",
+      "seconds": 55.723,
+      "error": null
+    }
+  ],
+  "checks": [
+    {
+      "name": "erc",
+      "status": "candidate_passed",
+      "errors": []
+    },
+    {
+      "name": "structure",
+      "status": "passed"
+    },
+    {
+      "name": "connectivity",
+      "status": "passed"
+    },
+    {
+      "name": "erc",
+      "status": "passed",
+      "errors": []
+    }
+  ],
+  "exit_code": 0,
+  "seconds": 59.084,
+  "error": null
+}

@@ -14,6 +14,9 @@ out/
 !samples/*.net
 !samples/*-erc.json
 !samples/*.csv
+!samples/**/*.net
+!samples/**/*-erc.json
+!samples/**/*.csv
 
 # === Python ===
 __pycache__/

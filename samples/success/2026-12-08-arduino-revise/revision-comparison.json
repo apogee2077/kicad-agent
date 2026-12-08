@@ -1,0 +1,13 @@
+{
+  "changes": [
+    {
+      "path": "/bom/4/value",
+      "before": "10k",
+      "after": "4.7k"
+    }
+  ],
+  "nets_unchanged": true,
+  "assertions_unchanged": true,
+  "profile_unchanged": true,
+  "status": "passed"
+}

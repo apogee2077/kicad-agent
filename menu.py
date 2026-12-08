@@ -85,7 +85,7 @@ def do_design() -> None:
     print("\n正在调用模型，可能需要 1~3 分钟，请稍候……")
     rc = run(["agent.py", "design", req, "--provider", "openai"])
     if rc == 0:
-        print("\n产物在 out/ 目录：design.json、design.kicad_sch")
+        print("\n产物在上方显示的 out/runs/ 本次运行目录：design.json、design.kicad_sch")
     else:
         # 失败时 agent.py 会直接退出，_finish 根本没跑，out/ 里还是上一次的产物。
         # 这里如果照样打印"产物在 out/"，会让人打开上一块板子的图。

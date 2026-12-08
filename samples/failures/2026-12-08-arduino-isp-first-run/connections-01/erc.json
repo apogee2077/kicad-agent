@@ -1,0 +1,68 @@
+{
+    "$schema": "https://schemas.kicad.org/erc.v1.json",
+    "coordinate_units": "mm",
+    "date": "2026-12-08T17:45:19",
+    "ignored_checks": [
+        {
+            "description": "Global label only appears once in the schematic",
+            "key": "single_global_label"
+        },
+        {
+            "description": "Four connection points are joined together",
+            "key": "four_way_junction"
+        },
+        {
+            "description": "SPICE model issue",
+            "key": "simulation_model_issue"
+        },
+        {
+            "description": "Assigned footprint doesn't match footprint filters",
+            "key": "footprint_filter"
+        }
+    ],
+    "included_severities": [
+        "error",
+        "warning",
+        "exclusion"
+    ],
+    "kicad_version": "10.0.8",
+    "sheets": [
+        {
+            "path": "/",
+            "uuid_path": "/5d9e403c-3261-48fc-9231-4eb8e1d4b521",
+            "violations": [
+                {
+                    "description": "在库 'Crystal' 中找不到封装 'Crystal_HC49-UB'",
+                    "items": [
+                        {
+                            "description": "符号 Y1 [Crystal_GND2]",
+                            "pos": {
+                                "x": 110.49,
+                                "y": 25.4
+                            },
+                            "uuid": "57f04cca-a336-43c2-a128-fb3ad21bb9b4"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "在库 'Button_Switch_SMD' 中找不到封装 'SW_SPST_SKQG_A'",
+                    "items": [
+                        {
+                            "description": "符号 SW1 [SW_Push]",
+                            "pos": {
+                                "x": 170.18,
+                                "y": 25.4
+                            },
+                            "uuid": "664d9aac-a792-4a4f-ac26-1caa6a8d1c7b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                }
+            ]
+        }
+    ],
+    "source": "erc_input.kicad_sch"
+}

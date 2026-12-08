@@ -1,0 +1,121 @@
+{
+  "meta": {
+    "name": "ATmega328P-P Arduino Minimal Board",
+    "description": "Minimal Arduino-compatible board with external 5V supply, 16MHz crystal, ISP and UART headers, no USB or regulators"
+  },
+  "params": {},
+  "bom": [
+    {
+      "ref": "U1",
+      "lib": "MCU_Microchip_ATmega",
+      "symbol": "ATmega328P-P",
+      "value": "ATmega328P-P",
+      "footprint": "Package_DIP:DIP-28_W15.24mm",
+      "rotation": 0
+    },
+    {
+      "ref": "Y1",
+      "lib": "Device",
+      "symbol": "Crystal_GND2",
+      "value": "16MHz",
+      "footprint": "Crystal:Crystal_HC49-UB",
+      "rotation": 0
+    },
+    {
+      "ref": "C1",
+      "lib": "Device",
+      "symbol": "C",
+      "value": "22pF",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "rotation": 0
+    },
+    {
+      "ref": "C2",
+      "lib": "Device",
+      "symbol": "C",
+      "value": "22pF",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "rotation": 0
+    },
+    {
+      "ref": "R1",
+      "lib": "Device",
+      "symbol": "R",
+      "value": "10k",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "rotation": 0
+    },
+    {
+      "ref": "SW1",
+      "lib": "Switch",
+      "symbol": "SW_Push",
+      "value": "Reset",
+      "footprint": "Button_Switch_SMD:SW_SPST_SKQG_A",
+      "rotation": 0
+    },
+    {
+      "ref": "C3",
+      "lib": "Device",
+      "symbol": "C",
+      "value": "100nF",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "rotation": 0
+    },
+    {
+      "ref": "C4",
+      "lib": "Device",
+      "symbol": "C",
+      "value": "100nF",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "rotation": 0
+    },
+    {
+      "ref": "C5",
+      "lib": "Device",
+      "symbol": "C",
+      "value": "100nF",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "rotation": 0
+    },
+    {
+      "ref": "J1",
+      "lib": "Connector",
+      "symbol": "AVR-ISP-6",
+      "value": "ISP",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x06_P2.54mm_Vertical",
+      "rotation": 0
+    },
+    {
+      "ref": "J2",
+      "lib": "Connector_Generic",
+      "symbol": "Conn_01x04",
+      "value": "UART",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical",
+      "rotation": 0
+    }
+  ],
+  "blocks": {
+    "power": [
+      "C3",
+      "C4",
+      "C5"
+    ],
+    "mcu": [
+      "U1"
+    ],
+    "clock": [
+      "Y1",
+      "C1",
+      "C2"
+    ],
+    "reset": [
+      "R1",
+      "SW1"
+    ],
+    "interface": [
+      "J1",
+      "J2"
+    ]
+  },
+  "unmatched": []
+}

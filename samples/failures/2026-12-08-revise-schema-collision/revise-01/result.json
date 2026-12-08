@@ -1,0 +1,7 @@
+{
+  "step": "revise",
+  "attempt": 1,
+  "status": "parser_failed",
+  "seconds": 47.24,
+  "error": "'list' object has no attribute 'bom'"
+}

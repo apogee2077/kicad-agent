@@ -100,7 +100,7 @@ class BomStage(BaseModel):
         return v
 
     @model_validator(mode="after")
-    def _check_blocks(self):
+    def _check_layout_blocks(self):
         known = {i.ref for i in self.bom}
         for block, refs in self.blocks.items():
             unknown = [r for r in refs if r not in known]
@@ -136,7 +136,7 @@ class ConnectionStage(BaseModel):
 
     @field_validator("circuit_blocks")
     @classmethod
-    def _check_blocks(cls, v: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _check_circuit_block_calls(cls, v: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for index, call in enumerate(v, start=1):
             if not isinstance(call, dict):
                 raise ValueError(f"circuit_blocks[{index}] 必须是对象")

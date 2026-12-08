@@ -1,0 +1,68 @@
+{
+    "$schema": "https://schemas.kicad.org/erc.v1.json",
+    "coordinate_units": "mm",
+    "date": "2026-12-08T17:51:09",
+    "ignored_checks": [
+        {
+            "description": "Global label only appears once in the schematic",
+            "key": "single_global_label"
+        },
+        {
+            "description": "Four connection points are joined together",
+            "key": "four_way_junction"
+        },
+        {
+            "description": "SPICE model issue",
+            "key": "simulation_model_issue"
+        },
+        {
+            "description": "Assigned footprint doesn't match footprint filters",
+            "key": "footprint_filter"
+        }
+    ],
+    "included_severities": [
+        "error",
+        "warning",
+        "exclusion"
+    ],
+    "kicad_version": "10.0.8",
+    "sheets": [
+        {
+            "path": "/",
+            "uuid_path": "/9f86cc01-cf7b-4f65-8c4f-803ee96cb937",
+            "violations": [
+                {
+                    "description": "在库 'Crystal' 中找不到封装 'Crystal_HC49-UB'",
+                    "items": [
+                        {
+                            "description": "符号 Y1 [Crystal]",
+                            "pos": {
+                                "x": 110.49,
+                                "y": 25.4
+                            },
+                            "uuid": "2bf436fb-b048-4dd3-b3cd-7823f1e1ecb5"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "在库 'Button_Switch_SMD' 中找不到封装 'SW_PUSH_6x6mm_Horizontal'",
+                    "items": [
+                        {
+                            "description": "符号 SW1 [SW_Push]",
+                            "pos": {
+                                "x": 170.18,
+                                "y": 25.4
+                            },
+                            "uuid": "a4215a76-1f6e-476d-aca5-45e0777e986b"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                }
+            ]
+        }
+    ],
+    "source": "design.kicad_sch"
+}

@@ -22,17 +22,21 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 import erc as erc_check
 from assertions import check_assertions
 from blocks import expand_circuit_blocks
 from coverage import complete_pins
+from correction_context import CorrectionContext
+from device_rules import PROFILES
 from generate import main as generate_main
 from pipeline import (build_bom_request, build_connection_request,
-                      build_revise_request, extract_json, parse_bom,
+                      build_revise_request, load_model_json, parse_bom,
                       parse_connections)
 from providers import make_provider
+from run_log import RunLog
 from schema import BomStage, ConnectionStage, Design, merge_stages
 from symbol_lib import load_symbol
 from validate_design import check_design, format_feedback
@@ -46,29 +50,54 @@ MAX_RETRIES = 4
 
 # ---------------------------------------------------------------- 反馈闭环
 
-def call_with_retry(provider, step: str, system: str, user: str, parser):
+def call_with_retry(provider, step: str, system: str, user: str, parser, *, run: RunLog | None = None):
     """调一次模型，解析失败就把错误回灌重试。"""
     last_error: Exception | None = None
+    original_user = user
+    context = CorrectionContext()
     for attempt in range(MAX_RETRIES + 1):
-        raw = provider.complete(system, user, step=step)
+        started = time.monotonic()
+        if run:
+            run.start_attempt(step, attempt + 1, system, user)
         try:
-            return parser(raw)
-        except Exception as exc:  # noqa: BLE001 - 任何不合规都要能回灌
+            raw = provider.complete(system, user, step=step)
+            if run:
+                run.response(raw)
+        except Exception as exc:
+            if run:
+                run.end_attempt("provider_failed", time.monotonic() - started, str(exc))
+            raise
+        try:
+            result = parser(raw)
+        except erc_check.ErcExecutionError as exc:
+            if run:
+                run.check("erc", "execution_failed", error=str(exc))
+                run.end_attempt("tool_failed", time.monotonic() - started, str(exc))
+            raise
+        except ValueError as exc:
             last_error = exc
-            # 保留模型原始输出，重试失败时这是唯一的排查依据
-            try:
-                Path("out").mkdir(exist_ok=True)
-                Path(f"out/last_raw_{step}.txt").write_text(raw, encoding="utf-8")
-            except OSError:
-                pass
-            print(f"  [第 {attempt + 1}/{MAX_RETRIES + 1} 次尝试] {step} 输出不合规："
-                  f"{type(exc).__name__}: {str(exc)[:300]}", file=sys.stderr)
+            context.add_validation_attempt([str(exc)])
+            if run:
+                run.end_attempt("rejected", time.monotonic() - started, str(exc))
+                run.write_json(run.path / f"{step}-history.json", context.validation_issues_history)
+            message = (f"  [第 {attempt + 1}/{MAX_RETRIES + 1} 次尝试] {step} 输出不合规："
+                       f"{type(exc).__name__}: {str(exc)[:300]}")
+            print(run.redact(message) if run else message, file=sys.stderr)
             user = (
-                f"{user}\n\n# 上一次输出无效\n\n"
-                f"错误信息：\n{exc}\n\n"
+                f"{original_user}\n\n# 上一次输出无效\n\n"
+                f"上一次完整输出：\n{raw}\n\n"
+                f"错误信息：\n{context.feedback()}\n\n"
                 "请修正上述问题，重新只输出合法 JSON。"
             )
-    raise SystemExit(f"{step} 重试 {MAX_RETRIES} 次后仍失败：{last_error}")
+        except Exception as exc:
+            if run:
+                run.end_attempt("parser_failed", time.monotonic() - started, str(exc))
+            raise
+        else:
+            if run:
+                run.end_attempt("accepted", time.monotonic() - started)
+            return result
+    raise RuntimeError(f"{step} 重试 {MAX_RETRIES} 次后仍失败：{last_error}")
 
 
 def parse_bom_checked(text: str) -> BomStage:
@@ -98,7 +127,7 @@ def parse_bom_checked(text: str) -> BomStage:
     return bom
 
 
-def make_connection_parser(bom: BomStage, *, use_erc: bool = True, verbose: bool = False):
+def make_connection_parser(bom: BomStage, *, use_erc: bool = True, verbose: bool = False, run: RunLog | None = None):
     """构造步骤 03 的解析器：解析 -> 积木 -> 补全 -> 校验 -> 断言 -> ERC。
 
     这是「把校验提前」的关键。以前 validate_design 跑在生成原理图之后，
@@ -121,6 +150,10 @@ def make_connection_parser(bom: BomStage, *, use_erc: bool = True, verbose: bool
 
         # 覆盖率：模型没提到的引脚由程序按规则补齐（电源脚例外，见 coverage.py）
         conn_expanded, coverage = complete_pins(bom_expanded, conn_expanded)
+        if run:
+            run.check("coverage", "failed" if coverage.blocking else "completed",
+                      auto_no_connect=coverage.auto_no_connect, auto_grounded=coverage.auto_grounded,
+                      blocking=coverage.blocking)
 
         design = merge_stages(bom_expanded, conn_expanded)
         data = design.model_dump(exclude_none=True)
@@ -143,11 +176,10 @@ def make_connection_parser(bom: BomStage, *, use_erc: bool = True, verbose: bool
             raise ValueError(message)
 
         if use_erc:
-            try:
-                violations = erc_check.erc_for_design(data)
-            except Exception as exc:  # noqa: BLE001 - ERC 自身故障不该伪装成设计错误
-                print(f"  [ERC 跳过] {exc}", file=sys.stderr)
-                violations = []
+            violations = erc_check.erc_for_design(
+                data, report_path=run.attempt_path / "erc.json" if run else None)
+            if run:
+                run.check("erc", "violations" if violations else "candidate_passed", errors=violations)
             if violations:
                 raise ValueError(
                     "KiCad ERC 报出电气违规，请修正后重新输出：\n"
@@ -161,9 +193,11 @@ def make_connection_parser(bom: BomStage, *, use_erc: bool = True, verbose: bool
     return parse_and_check
 
 
-def parse_design(text: str, *, use_erc: bool = True) -> Design:
+def parse_design(text: str, *, use_erc: bool = True, run: RunLog | None = None, required_profile: str | None = None) -> Design:
     """步骤 05 用：解析完整设计，并做同样的校验。"""
-    design = Design.model_validate(json.loads(extract_json(text)))
+    design = Design.model_validate(load_model_json(text))
+    if required_profile and design.meta.get("validation_profile") != required_profile:
+        raise ValueError(f"修正必须保留 meta.validation_profile={required_profile!r}，不能删除或更换验收契约")
     data = design.model_dump(exclude_none=True)
 
     errors, _warnings, _stats = check_design(data, strict=True)
@@ -179,11 +213,10 @@ def parse_design(text: str, *, use_erc: bool = True) -> Design:
         )
 
     if use_erc:
-        try:
-            violations = erc_check.erc_for_design(data)
-        except Exception as exc:  # noqa: BLE001 - ERC 自身故障不该伪装成设计错误
-            print(f"  [ERC 跳过] {exc}", file=sys.stderr)
-            violations = []
+        violations = erc_check.erc_for_design(
+            data, report_path=run.attempt_path / "erc.json" if run else None)
+        if run:
+            run.check("erc", "violations" if violations else "candidate_passed", errors=violations)
         if violations:
             raise ValueError(
                 "KiCad ERC 报出电气违规，请修正后重新输出：\n" + format_feedback(violations)
@@ -193,7 +226,7 @@ def parse_design(text: str, *, use_erc: bool = True) -> Design:
 
 # ---------------------------------------------------------------- 各步骤
 
-def _finish(design: Design, save_path: Path, sch_path: Path | None) -> int:
+def _finish(design: Design, save_path: Path, sch_path: Path | None, *, run: RunLog, use_erc: bool) -> int:
     """保存设计 JSON -> 校验 -> 生成原理图 -> 网表比对。"""
     save_path.parent.mkdir(parents=True, exist_ok=True)
     save_path.write_text(
@@ -201,28 +234,65 @@ def _finish(design: Design, save_path: Path, sch_path: Path | None) -> int:
         encoding="utf-8",
     )
     print(f"\n设计已保存: {save_path}")
+    run.artifact(save_path, "design.json")
 
     print("\n===== 04 结构校验 =====")
     from validate_design import validate as validate_design
     rc = validate_design(str(save_path))
     if rc != 0:
+        run.check("structure", "failed")
         print("结构校验未通过，停止。", file=sys.stderr)
         return rc
+    run.check("structure", "passed")
 
     sch_path = sch_path or save_path.with_suffix(".kicad_sch")
     print("\n===== 04 生成原理图 + 网表比对 =====")
-    return generate_main(["generate", str(save_path), str(sch_path)])
+    rc = generate_main(["generate", str(save_path), str(sch_path)])
+    run.check("connectivity", "passed" if rc == 0 else "failed")
+    for path in (sch_path, sch_path.with_suffix(".net")):
+        if path.is_file():
+            run.artifact(path, "design" + path.suffix)
+    if rc != 0:
+        return rc
+    if use_erc:
+        violations = erc_check.run_erc(sch_path, report_path=run.path / "design-erc.json")
+        run.check("erc", "violations" if violations else "passed", errors=violations)
+        if violations:
+            print(format_feedback(violations), file=sys.stderr)
+            return 1
+        print("ERC: PASS（0 error，warning 详见运行目录的 design-erc.json）")
+    return 0
+
+
+def _start_run(args, provider, request: str) -> tuple[RunLog, bool]:
+    run = RunLog(args.command, request, provider)
+    args.run_log = run
+    print(f"实验记录: {run.path}")
+    if getattr(args, "no_erc", False):
+        run.check("erc", "skipped_explicitly")
+        print("（已显式跳过 ERC，本次结果不代表 ERC 通过）")
+        return run, False
+    if not erc_check.available():
+        run.check("erc", "unavailable")
+        raise erc_check.ErcExecutionError("找不到 KiCad ERC；请修复环境，或显式 --no-erc 仅调试")
+    return run, True
 
 
 def cmd_design(args: argparse.Namespace) -> int:
     provider = make_provider(args.provider)
     requirement = " ".join(args.requirement)
+    run, use_erc = _start_run(args, provider, requirement)
     print(f"提供方: {provider.name}")
     print(f"需求  : {requirement}\n")
 
     print("===== 02 自然语言 -> BOM =====")
     sys_p, usr_p = build_bom_request(requirement)
-    bom = call_with_retry(provider, "bom", sys_p, usr_p, parse_bom_checked)
+    bom = call_with_retry(provider, "bom", sys_p, usr_p, parse_bom_checked, run=run)
+    if getattr(args, "profile", None):
+        bom.meta["validation_profile"] = args.profile
+        run.data["validation_profile"] = args.profile
+        run.flush()
+    run.write_json(run.path / "bom.json", bom.model_dump())
     print(f"得到 {len(bom.bom)} 个器件：")
     for item in bom.bom:
         print(f"  {item.ref:5s} {item.lib}:{item.symbol:22s} {item.value}")
@@ -234,12 +304,9 @@ def cmd_design(args: argparse.Namespace) -> int:
     print("\n===== 03 BOM + 真实引脚表 -> 连接关系 =====")
     sys_c, usr_c = build_connection_request(requirement, bom)
     print(f"（提示词长度 {len(usr_c)} 字符，含 {len(bom.bom)} 个器件的真实引脚表）")
-    use_erc = not getattr(args, "no_erc", False) and erc_check.available()
-    if not use_erc:
-        print("（ERC 已跳过）")
     bom_final, conn = call_with_retry(
         provider, "connections", sys_c, usr_c,
-        make_connection_parser(bom, use_erc=use_erc, verbose=True),
+        make_connection_parser(bom, use_erc=use_erc, verbose=True, run=run), run=run,
     )
     print(f"得到 {len(conn.nets)} 个网络、{len(conn.no_connect)} 个悬空引脚、"
           f"{len(conn.erc_power_flags)} 个电源标志网络")
@@ -248,30 +315,31 @@ def cmd_design(args: argparse.Namespace) -> int:
         print(f"使用了 {len(conn.circuit_blocks)} 个电路积木：{kinds}")
 
     design = merge_stages(bom_final, conn)
-    save = Path(args.save) if args.save else Path("out/design.json")
-    return _finish(design, save, Path(args.sch) if args.sch else None)
+    save = Path(args.save) if args.save else run.path / "design.json"
+    return _finish(design, save, Path(args.sch) if args.sch else None, run=run, use_erc=use_erc)
 
 
 def cmd_revise(args: argparse.Namespace) -> int:
     provider = make_provider(args.provider)
     current_path = Path(args.design)
     current = current_path.read_text(encoding="utf-8")
+    current_data = load_model_json(current)
+    run, use_erc = _start_run(args, provider, args.instruction)
+    run.write_json(run.path / "input-design.json", load_model_json(current))
     print(f"提供方: {provider.name}")
     print(f"原设计: {current_path}")
     print(f"修改  : {args.instruction}\n")
 
     print("===== 05 交互修正 =====")
     sys_r, usr_r = build_revise_request(current, args.instruction)
-    use_erc = not getattr(args, "no_erc", False) and erc_check.available()
     design = call_with_retry(
         provider, "revise", sys_r, usr_r,
-        lambda text: parse_design(text, use_erc=use_erc),
+        lambda text: parse_design(text, use_erc=use_erc, run=run,
+                                  required_profile=current_data.get("meta", {}).get("validation_profile")), run=run,
     )
 
-    save = Path(args.save) if args.save else current_path.with_name(
-        current_path.stem + "_revised.json"
-    )
-    return _finish(design, save, Path(args.sch) if args.sch else None)
+    save = Path(args.save) if args.save else run.path / "design.json"
+    return _finish(design, save, Path(args.sch) if args.sch else None, run=run, use_erc=use_erc)
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -291,6 +359,7 @@ def main(argv: list[str] | None = None) -> int:
     p_design.add_argument("--provider", default="auto", choices=["auto", "fixture", "openai"])
     p_design.add_argument("--save", help="设计 JSON 输出路径")
     p_design.add_argument("--sch", help="原理图输出路径")
+    p_design.add_argument("--profile", choices=PROFILES, help="显式启用参考电路功能契约（会保存在设计中）")
     p_design.add_argument("--no-erc", action="store_true",
                           help="跳过 KiCad ERC（调试用，正常应保持开启）")
     p_design.set_defaults(func=cmd_design)
@@ -310,9 +379,22 @@ def main(argv: list[str] | None = None) -> int:
     p_check.set_defaults(func=cmd_check)
 
     args = parser.parse_args(argv)
-    if args.command == "design":
-        args.requirement = args.requirement
-    return args.func(args)
+    error = None
+    rc = 2
+    try:
+        rc = args.func(args)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        run = getattr(args, "run_log", None)
+        print(run.redact(error) if run else error, file=sys.stderr)
+        if isinstance(exc, erc_check.ErcExecutionError) and run and run.data["erc"] != "unavailable":
+            run.check("erc", "execution_failed", error=error)
+    finally:
+        run = getattr(args, "run_log", None)
+        if run:
+            run.finish(rc, error)
+            print(f"\n本次运行: {run.data['status']}；实验记录: {run.path}")
+    return rc
 
 
 if __name__ == "__main__":

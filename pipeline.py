@@ -19,6 +19,7 @@ import re
 from pathlib import Path
 
 from blocks import block_catalog_text
+from device_rules import port_functions
 from net_repair import normalize_raw_connections
 from schema import BomStage, ConnectionStage
 from symbol_lib import load_symbol, symbol_pins
@@ -76,6 +77,10 @@ def pin_tables(bom: BomStage) -> str:
             f"`{num}`={name}" if name else f"`{num}`"
             for num, name in sorted(pins.items(), key=lambda kv: _pin_sort_key(kv[0]))
         )
+        functions = port_functions(item.lib, item.symbol, pins)
+        if functions:
+            rows += "\n数据手册补充的复用功能（按端口名匹配当前封装）：" + "，".join(
+                f"`{number}`={pins[number]}/{function}" for number, function in functions.items())
         blocks.append(f"### {item.ref}  （{item.lib}:{item.symbol}，{len(pins)} 脚）\n{rows}")
     return "\n\n".join(blocks)
 
@@ -150,8 +155,21 @@ def extract_json(text: str) -> str:
     raise ValueError("JSON 括号未闭合，回答可能被截断了")
 
 
+def load_model_json(text: str) -> dict:
+    """拒绝重复键，防止 pin_nets 的同一引脚被 JSON 解码器静默覆盖。"""
+    def unique_pairs(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"JSON 键重复: {key!r}；同一引脚只能指定一个网络，请修正而非合并")
+            obj[key] = value
+        return obj
+
+    return json.loads(extract_json(text), object_pairs_hook=unique_pairs)
+
+
 def parse_bom(text: str) -> BomStage:
-    return BomStage.model_validate(json.loads(extract_json(text)))
+    return BomStage.model_validate(load_model_json(text))
 
 
 def parse_connections(text: str) -> ConnectionStage:
@@ -161,6 +179,18 @@ def parse_connections(text: str) -> ConnectionStage:
     （见 net_repair.py）。因为 `Net` 校验器看到 nodes 里有网络名会直接抛格式错误，
     必须在 pydantic 之前把这些机械性歧义消化掉。
     """
-    payload = json.loads(extract_json(text))
+    payload = load_model_json(text)
+    if "pin_nets" in payload:
+        if payload.get("nets"):
+            raise ValueError("pin_nets 与 nets 不能同时提供连接，请只保留一种表示")
+        assignments = payload.pop("pin_nets")
+        if not isinstance(assignments, dict):
+            raise ValueError("pin_nets 必须是 {引脚: 网络名} 对象")
+        groups: dict[str, list[str]] = {}
+        for node, name in assignments.items():
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"pin_nets[{node!r}] 必须是非空网络名")
+            groups.setdefault(name, []).append(node)
+        payload["nets"] = [{"name": name, "nodes": nodes} for name, nodes in groups.items()]
     payload = normalize_raw_connections(payload)
     return ConnectionStage.model_validate(payload)
