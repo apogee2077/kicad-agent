@@ -2,7 +2,7 @@
 
 > 自然语言 → BOM → 引脚级连接 → 真实 KiCad 原理图
 >
-> **当前阶段：中期研发 · 引脚归属与独立功能契约** —— 继续打磨五步闭环，保留真实模型成功和失败的完整记录。
+> **截至 2026-12-09**：通用原理图生成、交互修改、PCB 布局布线及 DRC 已实现。最新正式工作台真实生成通过自动检查，仍需扩大在线验收覆盖。
 
 ---
 
@@ -42,7 +42,7 @@
 开源复用记录见 [`docs/GitHub开源复用调研.md`](docs/GitHub开源复用调研.md)：已改造 Circuitron
 的修正历史结构（`correction_context.py`），保留 MIT 许可；其他候选尚未集成。
 
-### 本轮可直接运行的 Arduino 参考任务
+### 历史任务与本轮复现
 
 ```powershell
 .venv\Scripts\python.exe agent.py design "设计 ATmega328P-P 最小系统：外部稳压5V、16MHz晶振和负载电容、复位上拉与按键、VCC/AVCC及AREF去耦、Connector:AVR-ISP-6接口、四针UART接口。不需要USB转串口、稳压器或LED。" --provider openai --profile atmega328p_minimal
@@ -61,7 +61,7 @@
 2026-12-08 材料整理时已复核本机环境、6 个测试脚本和 fixture 设计/修正流程。
 后续编码阶段新增 16 个回归用例并完成 Arduino 真实生成与改值验收，详见报告第 4.5 节；
 fixture 结果只验证程序链路，少量真实运行也不能推断复杂电路生成成功率。
-ERC 是原理图电气检查，PCB DRC 尚未实现，进阶挑战的验收口径仍需课程方确认。
+ERC 检查原理图。PCB 样板另行运行 KiCad DRC、未布通检查和原理图一致性检查，进阶挑战的验收口径仍需课程方确认。
 
 ---
 
@@ -70,7 +70,7 @@ ERC 是原理图电气检查，PCB DRC 尚未实现，进阶挑战的验收口�
 | 依赖 | 版本 | 说明 |
 | --- | --- | --- |
 | Python | 3.10+ | 开发时用 3.13.7 |
-| KiCad | **8.0+**（含 `kicad-cli`） | 开发时用 10.0.6；安装器默认会把 `kicad-cli` 加进 PATH |
+| KiCad | **10.0**（含 `kicad-cli`） | 主验收版本 10.0.8，另有 KiCad 8.0.9 兼容记录 |
 | 操作系统 | Windows / macOS / Linux | 路径自动探测，见下 |
 
 **不需要**手动改代码里的 KiCad 路径。`kicad_env.py` 的解析优先级：
@@ -105,20 +105,31 @@ python -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
-### 3.0 最简单的方式：双击运行
+### 3.0 可视化对话工作台
 
-项目根目录有 **`run.bat`**，双击即可打开操作菜单，不需要记任何命令：
+Windows 下双击项目根目录的 **`run.bat`**，它会启动仅监听本机的 NiceGUI 工作台并打开浏览器。首次安装依赖后即可：
 
-| 编号 | 功能 | 需要密钥 |
-| --- | --- | --- |
-| 1 | 环境自检（KiCad 是否装好） | 否 |
-| 2 | 工具自检（三个工具函数是否正常） | 否 |
-| 3 | 一句话生成电路板 | 是 |
-| 4 | 修改已有设计（如把 LED 换红色） | 是 |
-| 5 | 校验设计文件（引脚 / 短路 / 漏接 / 地脚归属） | 否 |
-| 6 | 打开 `samples/` 看现成的原理图 | 否 |
+1. 像聊天一样描述电路，也可以先讨论元件、供电和接口；Agent 会决定先回答、询问缺失条件、生成、修改或重新检查。
+2. 连续补充要求，无需手动挑选“Arduino 示例”或输入设计文件路径。成功生成后，右侧显示 BOM、网络、ERC 摘要和原理图 SVG 预览。
+3. 在历史版本中切换基准，后续修改以所选版本为起点。每次运行和设计版本都保存到 `out/chats/`，原始模型交互与校验记录另见 `out/runs/`。
+4. 点击“打开原理图”用本机 KiCad 查看；“下载 JSON / 网表 / ERC”用于检查产物。
 
-下面的命令行方式与菜单完全等价，方便写进报告或录制演示视频。
+LLM 始终使用本机 `.env` 的配置；缺少密钥时页面会报错，不会悄悄显示固定 fixture 结果。生成与修改继续调用已有校验管线。
+
+命令行仍可单独运行（见下文），GUI 不会取代 Agent 工具入口。
+
+#### 自动布局布线（进阶）
+
+生成原理图后，在右侧「PCB」页点击「生成 PCB」。管线按封装尺寸、网络和间距自动摆位并尝试生成双层板。页面会显示线路预览和检查结果，可打开或下载 `.kicad_pcb` 与 DRC 报告。PCB 随原理图版本保存，改版后可以重新生成。
+
+将 [Freerouting 2.6.0 CLI](https://github.com/freerouting/freerouting/releases/tag/v2.6.0) 放到 `out/pcb-tools/`，或设置 `FREEROUTING_CLI` 指向可执行文件。原理图中的每个上板器件需要有实际封装，所接引脚须对应焊盘。也可以用命令行生成双层板：
+
+```powershell
+.venv\Scripts\python.exe pcb_pipeline.py 路径\design.kicad_sch out/pcb/my-board
+.venv\Scripts\python.exe pcb_pipeline.py 路径\design.kicad_sch 路径\layout.json out/pcb/manual-board
+```
+
+第二条命令可指定摆位文件，以 mm 定义矩形板框、位置、安装孔和丝印。PCB 管线从原理图重新导出网表，用封装焊盘号分配网络，经 DSN／SES 本地布线，再铺铜、运行 DRC 和原理图一致性检查。通过后发布到指定的新目录，失败诊断存于同级的尝试目录。自动摆位当前使用通用双层矩形板和默认规则。特殊板形、阻抗、走线长度等专项要求需明确设置并另行验收。
 
 ### 3.1 先自检环境
 
@@ -130,7 +141,7 @@ python -m venv .venv
 
 ```
 kicad-cli : D:\apps new\KiCad10.0\10.0\bin\kicad-cli.exe
-版本      : 10.0.6
+版本      : 10.0.8
 符号库    : D:\apps new\KiCad10.0\10.0\share\kicad\symbols
 内置Python: D:\apps new\KiCad10.0\10.0\bin\python.exe
 ```
@@ -231,9 +242,45 @@ revise 返回预设的红光修正版。它验证下游流程，不能证明模�
 cp .env.example .env    # 然后填 LLM_API_KEY / LLM_BASE_URL / LLM_MODEL
 ```
 
+### 3.6 GUI 与 Agent 的边界
+
+双击 `run.bat` 后输入自选需求，例如「设计 RC 低通。J1 三脚输入，1 脚接信号、2 脚接地，J2 两脚输出，串联 10k、100nF 对地」。生成后可继续输入「把输入改到 J1.3，电阻改成 22k」。常规任务均走 LLM BOM 和引脚级 JSON。已有参考板在明确要求复现预设时才可启用。
+
+对于 `maas.qianwenaiapi.com` 课程网关，可设置 `LLM_MODEL=qwen4-max`。修改 `.env` 后重新启动 GUI 进程以加载新配置。
+
+`gui.py`（NiceGUI 页面）仅负责多会话交互、历史版本、BOM / 网络呈现与产物打开；
+`conversation.py` 读取自然语言对话，由真实 LLM 选择“回答、澄清、生成、修改、检查”；
+`workbench_tools.py` 是工具注册位置，`workbench_worker.py` 在独立子进程中调用现有 `agent.py` 与 KiCad，
+将结构、功能断言、ERC 与网表校验结果返回。界面不包含器件规则，模型也不能指定 shell 命令或任意保存路径。
+
+新增 Agent 能力时，在工具层注册固定工具，补充其提示词能力描述与结构化返回，再由界面展示结果；
+Arduino 最小系统仍是回归验收样例，而不是写死的 GUI 任务。
+
+GUI 复用 [NiceGUI](https://github.com/zauberzeug/nicegui)（MIT）；聊天布局参考其
+[AI chat example](https://github.com/zauberzeug/nicegui/blob/main/examples/chat_with_ai/main.py)。
+
 ---
 
 ## 4. 已验证的链路
+
+### 最新真实工作台记录（2026-12-09）
+
+- 17:17：qwen4-max 完成通用生成，BOM 第 3 次、连接第 2 次通过。21 器件、32 网络，实际 KiCad 10.0.8 网表比对与 ERC 通过（0 错误、0 警告），GUI 保存设计版本。
+- 同一天也有 BOM 五次格式校验失败、会话路由失败。尚需多种自选需求的在线生成、修改和完整功能复核。
+- 交付验收使用真实模型端到端运行。以下固定回复实验仅作为开发回归证据。详情见 [开发日志第 34 节](docs/开发日志.md)。
+
+### 本地回归
+
+无密钥复现使用 KiCad 10。安装在自定义位置时，将 `KICAD_ROOT` 指到包含 `bin` 目录的安装根目录：
+
+```powershell
+$env:KICAD_ROOT = 'C:\Program Files\KiCad\10.0'
+.venv\Scripts\python.exe tests/manual_general_acceptance.py
+# 可选进阶，需安装 Freerouting
+.venv\Scripts\python.exe tests/manual_general_acceptance.py --pcb
+```
+
+脚本以固定的模型回复测试 RC 低通、低压全桥整流、LM358 双路跟随器。在 KiCad 8.0.9 和 10.0.8 上均通过网表一致性、ERC 零错误及自动 PCB DRC。RC 还覆盖拓扑和阻值的同轮修改、错误引脚拒绝及再次检查。ERC 警告与结果路径见 `docs/开发日志.md` 第 33 节。
 
 `spike_gen_sch.py` 从零生成「电池 → 电阻 → LED」串联电路，全程不依赖任何手工画的工程文件：
 
@@ -387,8 +434,7 @@ KiCad 自带的 `bin/python.exe` 才**能** `import pcbnew`，PCB 相关必须�
 
 ## 8. 关于 KiCad 版本（重要）
 
-- 本仓库固定输出 **KiCad 6 语法 + `version 20211014`**，KiCad 8 / 9 / 10 都能读，
-  这是为了兼容「助教可能用 KiCad 8 验收」而做的保守选择。
+- 原理图写入 **`version 20211014`**，以兼容旧版文档格式。当前验收表注明实际运行 KiCad 版本。
 - ⚠️ **一旦用 KiCad 10 的图形界面打开再保存**，文件会被自动升级成 10 的格式
   （`version 20250114` 等），届时**用 KiCad 8 就打不开了**。
 - 所以：自动化流程产出的文件可以直接交；如果为了拍演示视频用 GUI 打开过，
@@ -404,7 +450,7 @@ KiCad 自带的 `bin/python.exe` 才**能** `import pcbnew`，PCB 相关必须�
 - [x] 02 自然语言 → BOM：提示词 `prompts/bom.md` + **符号库检索**（不再依赖静态白名单）
 - [x] 03 连接关系生成：提示词 `prompts/connections.md` + 注入真实引脚表
 - [x] 04 JSON → 原理图：`sch_writer.py` + `generate.py`，连通性分区比对
-- [x] 05 交互修正：提示词 `prompts/revise.md`，改值不动连接
+- [x] 05 交互修正：`prompts/revise.md`，按位号和引脚执行增删器件、改值和改线
 - [x] 反馈闭环：输出不合规时把错误回灌重试（最多 5 次）
 - [x] 离线回归：`--provider fixture`，无 key 也能验证全链路
 - [x] **引脚语义规则**（`pin_rules.py`）：地脚分散 / 地脚接电源网 / 电源脚接地网
@@ -413,21 +459,21 @@ KiCad 自带的 `bin/python.exe` 才**能** `import pcbnew`，PCB 相关必须�
 - [x] **显式失败**（`unmatched`）：做不到的需求点由模型自述，不静默顶替
 - [x] **断言校验**（`assertions.py`）：模型声明不变量，代码验证
 - [ ] 复杂板连接生成：引脚唯一归属与按功能块生成
-- [ ] 补二端器件短接检测与功能断言覆盖约束
-- [ ] 保存每次真实模型运行的需求、原始响应、校验反馈和结果
+- [x] 普通 Device 二端器件同网旁路检测（通用功能断言覆盖仍需扩展）
+- [x] 保存每次真实模型运行的需求、原始响应、校验反馈和结果
 - [ ] 建立多种固定需求的回归实验，统计成功率和失败类型
-- [ ] PCB DRC / 其他课程进阶挑战的实现与验收
-- [ ] 多轮对话式修正（当前每次 revise 独立，不带上下文）
+- [x] 通用封装摆位、自动布线和 KiCad DRC 验收，覆盖三种离线电路和本地 ATmega328P 样板
+- [x] NiceGUI 多会话工作台与多轮上下文传递（已有真实生成记录，稳定性及通用修改待扩大验证）
 - [ ] 原理图排版优化（当前按功能块排布，标签密集处偏挤）
 - [ ] 12V / 大电流方案的器件选型（白名单放开后技术上已可行，未实测）
 
-后期再安排报告定稿、PPT 更新和视频录制；课程交付要求作为路线约束保留。
+课程报告已同步截至 12 月 9 日的结果。答辩 PPT 为草稿，真实 3–5 分钟录屏及最终课程提交仍待完成。
 
 ---
 
 ## 10. 借鉴与致谢
 
-本项目的部分设计思想借鉴了以下开源项目，在此明确标注来源，未复制其代码：
+以下是 CircuitAgent 思路参考与本地对应实现：
 
 | 来源项目 | 许可证 | 借鉴了什么 | 我们的实现 |
 | --- | --- | --- | --- |
@@ -435,17 +481,17 @@ KiCad 自带的 `bin/python.exe` 才**能** `import pcbnew`，PCB 相关必须�
 | 同上 | MIT | 每个积木配独立单元测试的做法 | `tests/test_blocks.py` |
 | 同上 | MIT | `unmatched` 字段（未识别意图单独上报，不静默丢弃） | `prompts/bom.md` 的 `unmatched` + `agent.py` 打印告警 |
 
-其余项目（[circuitron](https://github.com/IAGOVP/circuitron)、[ChatSCH](https://dl.acm.org/doi/10.1007/978-981-92-3441-7_32)、[Nature LLM-EDA 框架](https://www.nature.com/articles/s41598-026-75880-8) 等）仅作调研参考，未采用其代码。
+ChatSCH 等历史资料仅作调研参考。
 历史调研记录见 [`docs/提示词与架构调研.md`](docs/提示词与架构调研.md)。
 2026-12-08 的源码复核和接入方案见 [`docs/GitHub开源复用调研.md`](docs/GitHub开源复用调研.md)。
 
-上述“未采用代码”仅描述候选项目：本项目**已直接依赖 `kiutils==1.4.8`**
+本项目**已直接依赖 `kiutils==1.4.8`**
 （[上游](https://github.com/mvnmgrx/kiutils)，GPL-3.0），用于原理图读写。
 已改造 [Circuitron](https://github.com/Shaurya-Sethi/circuitron) 的 `CorrectionContext`，
 来源提交 `6e2be932deab505464b62e1981eec55c997e8859`，本地实现为 `correction_context.py`，
 许可见 [`third_party/Circuitron-LICENSE`](third_party/Circuitron-LICENSE)。
 移除了上游模型/代理依赖，改为当前校验反馈结构；重复错误只提示，实验落盘由 `run_log.py` 实现。
-CircuitAgent 积木、SKiDL 等仍为后续候选，未集成。
+CircuitAgent 和 SKiDL 作为架构参考，均未复制源代码或接入运行时依赖。Konnect-EDA 的 DSN/SES、实际布线后独立 DRC 与板图版本映射思路见 `docs/开发日志.md` 第 32 节；本项目 PCB 管线为独立实现，依赖官方 KiCad `pcbnew` API 与官方 Freerouting CLI。增加本项目实现并不意味着任意设计都能一次成功或满足电气及法规验证。
 
 **为什么要借鉴它**：本项目实测两次让真实模型生成流水灯电路，模型两次都把 LED 与限流电阻接错（`GPIO—电阻—GND`、LED 阳极悬空），且三次重试仍复现 —— 这是概念性错误，靠反馈无法纠正。改用积木后，该段拓扑由代码保证，模型只需指定「哪个 GPIO 驱动什么颜色的 LED」。
 

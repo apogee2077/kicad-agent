@@ -21,7 +21,7 @@ from pathlib import Path
 from blocks import block_catalog_text
 from device_rules import port_functions
 from net_repair import normalize_raw_connections
-from schema import BomStage, ConnectionStage
+from schema import BomItem, BomStage, ConnectionStage, Design, Net
 from symbol_lib import load_symbol, symbol_pins
 from symbol_search import candidates_markdown
 
@@ -112,10 +112,15 @@ def build_connection_request(requirement: str, bom: BomStage) -> tuple[str, str]
     return system, user
 
 
-def build_revise_request(design_json: str, instruction: str) -> tuple[str, str]:
+def build_revise_request(design_json: str, instruction: str, context: dict | None = None) -> tuple[str, str]:
     """步骤 05：按追问修改已有设计。"""
     template = load_prompt("revise")
     user = render(template, DESIGN=design_json.strip(), INSTRUCTION=instruction.strip())
+    user += "\n\n## 现有器件实际引脚\n" + pin_tables(BomStage.model_validate(load_model_json(design_json)))
+    user += "\n\n## 新器件候选\n" + candidates_markdown(instruction)
+    if context:
+        user += ("\n\n# 会话上下文（历史仅作参考，以当前设计和本轮明确修改为准）\n"
+                 + json.dumps(context, ensure_ascii=False))
     system = "你是资深硬件工程师。你只输出严格合法的 JSON，不输出任何多余文字。"
     return system, user
 
@@ -128,6 +133,8 @@ _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.MULTILINE)
 def extract_json(text: str) -> str:
     """从模型回答里挖出 JSON：容忍代码围栏和前后废话。"""
     cleaned = _FENCE_RE.sub("", text).strip()
+    if cleaned.startswith("["):
+        raise ValueError('JSON 顶层必须是一个对象，不能是数组或功能块说明。连接示例：{"pin_nets":{"J1.1":"+5V","R1.1":"+5V"}}。')
     start = cleaned.find("{")
     if start < 0:
         raise ValueError(f"回答里找不到 JSON 对象，开头是：{text[:120]!r}")
@@ -155,17 +162,35 @@ def extract_json(text: str) -> str:
     raise ValueError("JSON 括号未闭合，回答可能被截断了")
 
 
-def load_model_json(text: str) -> dict:
-    """拒绝重复键，防止 pin_nets 的同一引脚被 JSON 解码器静默覆盖。"""
+def decode_unique_json(text: str):
+    """解码一份完整 JSON，拒绝解码器静默覆盖重复键。"""
     def unique_pairs(pairs):
         obj = {}
         for key, value in pairs:
             if key in obj:
-                raise ValueError(f"JSON 键重复: {key!r}；同一引脚只能指定一个网络，请修正而非合并")
+                raise ValueError(f"JSON 键重复: {key!r}")
             obj[key] = value
         return obj
 
-    return json.loads(extract_json(text), object_pairs_hook=unique_pairs)
+    return json.loads(text, object_pairs_hook=unique_pairs)
+
+
+def load_model_json(text: str) -> dict:
+    """提取并解析电路生成阶段使用的 JSON 对象。"""
+    extracted = extract_json(text)
+    try:
+        return decode_unique_json(extracted)
+    except json.JSONDecodeError as exc:
+        # 原始回答不修改；给模型具体位置，避免只有英文异常导致连续重复错误。
+        lines = extracted.splitlines()
+        nearby = "\n".join(f"{i + 1}: {lines[i]}" for i in range(
+            max(0, exc.lineno - 3), min(len(lines), exc.lineno + 1)))
+        raise ValueError(
+            f"JSON 语法错误：第 {exc.lineno} 行第 {exc.colno} 列，{exc.msg}。\n"
+            f"附近原文：\n{nearby}\n"
+            "请检查数组必须用 ] 结束、对象用 } 结束，相邻项用逗号分隔；"
+            "例如 assertions 是数组，末尾必须为 ]，不能写成 }。重新输出完整合法 JSON。"
+        ) from exc
 
 
 def parse_bom(text: str) -> BomStage:
@@ -179,7 +204,24 @@ def parse_connections(text: str) -> ConnectionStage:
     （见 net_repair.py）。因为 `Net` 校验器看到 nodes 里有网络名会直接抛格式错误，
     必须在 pydantic 之前把这些机械性歧义消化掉。
     """
-    payload = load_model_json(text)
+    cleaned = _FENCE_RE.sub("", text).strip()
+    if cleaned.startswith("["):
+        wrapped = decode_unique_json(cleaned)
+        if (not isinstance(wrapped, list) or len(wrapped) != 1
+                or not isinstance(wrapped[0], dict)
+                or not (wrapped[0].keys() & {"pin_nets", "nets"})
+                or isinstance(wrapped[0].get("nets"), dict)):
+            raise ValueError('JSON 顶层必须是一个对象，不能是 BOM 或功能块数组。请用 {"pin_nets":{"J1.1":"+5V","R1.1":"+5V"}}。')
+        payload = wrapped[0]
+    else:
+        payload = load_model_json(text)
+    if "pin_nets" not in payload and "nets" not in payload:
+        raise ValueError('缺少顶层 pin_nets。请用一个对象给出所有器件的引脚到网络映射，不要输出功能块说明。')
+    unknown = payload.keys() - ConnectionStage.model_fields.keys() - {"pin_nets"}
+    if unknown:
+        raise ValueError(f"接线阶段包含未定义字段：{', '.join(sorted(unknown))}。仅输出接线对象。")
+    if isinstance(payload.get("nets"), dict):
+        raise ValueError('引脚到网络的对象应放在 pin_nets 字段，nets 字段只接受网络数组。请输出整板连线。')
     if "pin_nets" in payload:
         if payload.get("nets"):
             raise ValueError("pin_nets 与 nets 不能同时提供连接，请只保留一种表示")
@@ -194,3 +236,86 @@ def parse_connections(text: str) -> ConnectionStage:
         payload["nets"] = [{"name": name, "nodes": nodes} for name, nodes in groups.items()]
     payload = normalize_raw_connections(payload)
     return ConnectionStage.model_validate(payload)
+
+
+def apply_revision(original: dict, response: str) -> Design:
+    """Apply explicitly named edits to a fresh copy of the current design."""
+    edit = load_model_json(response)
+    allowed = {"remove", "components", "pin_nets", "params", "assertions", "blocks"}
+    if not edit or edit.keys() - allowed:
+        raise ValueError("仅接受修改字段 remove、components、pin_nets、params、assertions、blocks")
+    data = Design.model_validate(original).model_dump()
+    remove = edit.get("remove", [])
+    if not isinstance(remove, list) or any(not isinstance(ref, str) for ref in remove):
+        raise ValueError("remove 必须为要删除的位号数组")
+    parts = {p["ref"]: p for p in data["bom"]}
+    if set(remove) - parts.keys():
+        raise ValueError("要删除的位号不在当前 BOM")
+    for ref in remove:
+        parts.pop(ref, None)
+    changes = edit.get("components", {})
+    if not isinstance(changes, dict):
+        raise ValueError("components 必须为按位号索引的对象")
+    replaced_pins = {}
+    for ref, fields in changes.items():
+        if ref in remove or not isinstance(fields, dict) or fields.keys() - (BomItem.model_fields.keys() - {"ref"}):
+            raise ValueError(f"{ref}: 元件修改有无效字段，或同一位号同时删除和修改")
+        previous = parts.get(ref, {})
+        if not previous and {"lib", "symbol", "value", "footprint"} - fields.keys():
+            raise ValueError(f"新增器件 {ref} 必须提供 lib、symbol、value 和 footprint")
+        part = BomItem.model_validate({**previous, **fields, "ref": ref})
+        if (part.lib, part.symbol) != (previous.get("lib"), previous.get("symbol")):
+            try:
+                replaced_pins[ref] = symbol_pins(load_symbol(part.lib, part.symbol))
+            except (FileNotFoundError, KeyError, ValueError) as exc:
+                raise ValueError(f"{ref}: 找不到符号 {part.lib}:{part.symbol}，{exc}") from exc
+        parts[ref] = part.model_dump()
+    data["bom"] = list(parts.values())
+    data["blocks"] = {block: [ref for ref in refs if ref in parts] for block, refs in data["blocks"].items()}
+    for key in ("params", "blocks"):
+        if key in edit:
+            if not isinstance(edit[key], dict):
+                raise ValueError(f"{key} 必须是对象")
+            data[key].update(edit[key])
+    if "assertions" in edit:
+        data["assertions"] = edit["assertions"]
+
+    def pin_remains(node):
+        ref, pin = node.rsplit(".", 1)
+        return ref in parts and (ref not in replaced_pins or pin in replaced_pins[ref])
+
+    net_map = {node: net["name"] for net in data["nets"] for node in net["nodes"] if pin_remains(node)}
+    disconnected = {node for node in data["no_connect"] if pin_remains(node)}
+    links = edit.get("pin_nets", {})
+    if not isinstance(links, dict):
+        raise ValueError("pin_nets 必须是引脚到网络名或 null 的映射")
+    for node, net in links.items():
+        ref, sep, pin = node.rpartition(".")
+        if not sep or ref not in parts:
+            raise ValueError(f"{node}: 修改引用了不存在的器件引脚")
+        if ref not in replaced_pins:
+            part = parts[ref]
+            replaced_pins[ref] = symbol_pins(load_symbol(part["lib"], part["symbol"]))
+        if pin not in replaced_pins[ref]:
+            raise ValueError(f"{node}: 修改引用了不存在的器件引脚，可选引脚为 {', '.join(replaced_pins[ref])}")
+        if net is not None and (not isinstance(net, str) or not net.strip()):
+            raise ValueError(f"{node}: 请输入非空网络名或 null")
+        if net is None:
+            net_map.pop(node, None)
+            disconnected.add(node)
+        else:
+            net_map[node] = net
+            disconnected.discard(node)
+    original_refs = {part["ref"] for part in original["bom"]}
+    missing_new_pins = [f"{ref}.{pin}" for ref in sorted(parts.keys() - original_refs) for pin in replaced_pins[ref]
+                        if f"{ref}.{pin}" not in links]
+    if missing_new_pins:
+        raise ValueError("新增器件必须显式连接或断开每个引脚：" + ", ".join(missing_new_pins[:12]))
+    groups = {}
+    for node, net in net_map.items():
+        groups.setdefault(net, []).append(node)
+    if single := [f"{name}（{nodes[0]}）" for name, nodes in groups.items() if len(nodes) == 1]:
+        raise ValueError("修改后网络只剩一个引脚，请接入第二个引脚或显式断开该引脚：" + ", ".join(single))
+    data["nets"] = [Net(name=name, nodes=nodes).model_dump() for name, nodes in groups.items()]
+    data["no_connect"] = sorted(disconnected)
+    return Design.model_validate(data)

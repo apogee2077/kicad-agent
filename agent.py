@@ -21,16 +21,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import erc as erc_check
 from assertions import check_assertions
 from blocks import expand_circuit_blocks
 from coverage import complete_pins
 from correction_context import CorrectionContext
-from device_rules import PROFILES
+from device_rules import PROFILES, check_regulator_selection
 from generate import main as generate_main
 from pipeline import (build_bom_request, build_connection_request,
                       build_revise_request, load_model_json, parse_bom,
@@ -48,14 +50,28 @@ from validate_design import check_design, format_feedback
 MAX_RETRIES = 4
 
 
+class GenerationFailure(RuntimeError):
+    """保留本步骤所有失败证据，界面不能只显示最后一个 JSON 错误。"""
+    def __init__(self, step: str, attempts: int, history: list[dict]):
+        self.details = {"step": step, "attempts": attempts, "issues": history,
+                        "category": "model_output_rejected"}
+        last = history[-1]["issues"][0] if history else "未知错误"
+        label = {"bom": "元件清单生成", "connections": "引脚连接生成", "revise": "设计修改"}.get(step, step)
+        super().__init__(f"{label}经过 {attempts} 次尝试仍未通过校验。最后一次原因：{last}")
+
+
 # ---------------------------------------------------------------- 反馈闭环
 
-def call_with_retry(provider, step: str, system: str, user: str, parser, *, run: RunLog | None = None):
+def call_with_retry(provider, step: str, system: str, user: str, parser, *, run: RunLog | None = None,
+                    progress=None):
     """调一次模型，解析失败就把错误回灌重试。"""
     last_error: Exception | None = None
     original_user = user
     context = CorrectionContext()
     for attempt in range(MAX_RETRIES + 1):
+        if progress:
+            label = {"bom": "生成 BOM", "connections": "生成连接并校验", "revise": "修改设计并校验"}.get(step, step)
+            progress(f"{label} · 第 {attempt + 1}/{MAX_RETRIES + 1} 次尝试")
         started = time.monotonic()
         if run:
             run.start_attempt(step, attempt + 1, system, user)
@@ -83,9 +99,20 @@ def call_with_retry(provider, step: str, system: str, user: str, parser, *, run:
             message = (f"  [第 {attempt + 1}/{MAX_RETRIES + 1} 次尝试] {step} 输出不合规："
                        f"{type(exc).__name__}: {str(exc)[:300]}")
             print(run.redact(message) if run else message, file=sys.stderr)
+            previous_output = f"上一次输出：\n{raw}\n\n"
+            if step == "connections":
+                try:
+                    candidate = parse_connections(raw)
+                except ValueError:
+                    previous_output = "上次回答缺少可用的接线对象。直接按本阶段的格式返回接线。\n\n"
+                else:
+                    previous_output = ("上一次接线候选（按网络列出，包含待修的接线）：\n"
+                                       + candidate.model_dump_json(exclude_defaults=True) + "\n\n")
+            if context.repeated_failure():
+                previous_output = "同一错误连续出现。请从原始约束重新生成，不要沿用此前的输出结构。\n\n"
             user = (
                 f"{original_user}\n\n# 上一次输出无效\n\n"
-                f"上一次完整输出：\n{raw}\n\n"
+                f"{previous_output}"
                 f"错误信息：\n{context.feedback()}\n\n"
                 "请修正上述问题，重新只输出合法 JSON。"
             )
@@ -97,7 +124,7 @@ def call_with_retry(provider, step: str, system: str, user: str, parser, *, run:
             if run:
                 run.end_attempt("accepted", time.monotonic() - started)
             return result
-    raise RuntimeError(f"{step} 重试 {MAX_RETRIES} 次后仍失败：{last_error}")
+    raise GenerationFailure(step, MAX_RETRIES + 1, context.validation_issues_history)
 
 
 def parse_bom_checked(text: str) -> BomStage:
@@ -112,7 +139,7 @@ def parse_bom_checked(text: str) -> BomStage:
     模型下一轮就能改对——这才是可收敛的反馈。
     """
     bom = parse_bom(text)
-    bad: list[str] = []
+    bad: list[str] = check_regulator_selection([item.model_dump() for item in bom.bom])
     for item in bom.bom:
         try:
             load_symbol(item.lib, item.symbol)
@@ -120,7 +147,7 @@ def parse_bom_checked(text: str) -> BomStage:
             bad.append(f"{item.ref}（{item.lib}:{item.symbol}）-> {exc}")
     if bad:
         raise ValueError(
-            "以下符号在 KiCad 符号库里找不到（库名与符号名都要逐字一致）：\n"
+            "以下元件存在符号/型号问题（库名、符号名及固定/可调版本必须对应）：\n"
             + "\n".join(f"- {b}" for b in bad[:8])
             + "\n请改用库里真实存在的符号；候选符号见「可用符号」一节。"
         )
@@ -150,6 +177,15 @@ def make_connection_parser(bom: BomStage, *, use_erc: bool = True, verbose: bool
 
         # 覆盖率：模型没提到的引脚由程序按规则补齐（电源脚例外，见 coverage.py）
         conn_expanded, coverage = complete_pins(bom_expanded, conn_expanded)
+        from power_flags import derive_erc_power_flags
+        requested_flags = list(conn_expanded.erc_power_flags)
+        conn_expanded.erc_power_flags = derive_erc_power_flags(bom_expanded, conn_expanded)
+        if run:
+            run.check("power_flags", "derived", model_requested=requested_flags,
+                      applied=conn_expanded.erc_power_flags)
+            if bom_expanded.meta.get("circuit_block_bindings"):
+                run.check("block_expansion", "completed", bindings=bom_expanded.meta["circuit_block_bindings"],
+                          assertion_resolution=bom_expanded.meta.get("block_assertion_resolution", []))
         if run:
             run.check("coverage", "failed" if coverage.blocking else "completed",
                       auto_no_connect=coverage.auto_no_connect, auto_grounded=coverage.auto_grounded,
@@ -157,6 +193,9 @@ def make_connection_parser(bom: BomStage, *, use_erc: bool = True, verbose: bool
 
         design = merge_stages(bom_expanded, conn_expanded)
         data = design.model_dump(exclude_none=True)
+        report_dir = (run.attempt_path or run.path) if run else None
+        if run:
+            run.write_json(report_dir / "candidate.json", data)
 
         errors, _warnings, _stats = check_design(data, strict=True)
         if coverage.blocking:
@@ -177,7 +216,7 @@ def make_connection_parser(bom: BomStage, *, use_erc: bool = True, verbose: bool
 
         if use_erc:
             violations = erc_check.erc_for_design(
-                data, report_path=run.attempt_path / "erc.json" if run else None)
+                data, report_path=report_dir / "erc.json" if report_dir else None)
             if run:
                 run.check("erc", "violations" if violations else "candidate_passed", errors=violations)
             if violations:
@@ -198,6 +237,11 @@ def parse_design(text: str, *, use_erc: bool = True, run: RunLog | None = None, 
     design = Design.model_validate(load_model_json(text))
     if required_profile and design.meta.get("validation_profile") != required_profile:
         raise ValueError(f"修正必须保留 meta.validation_profile={required_profile!r}，不能删除或更换验收契约")
+    from power_flags import derive_erc_power_flags
+    requested_flags = list(design.erc_power_flags)
+    design.erc_power_flags = derive_erc_power_flags(design, design)
+    if run:
+        run.check("power_flags", "derived", model_requested=requested_flags, applied=design.erc_power_flags)
     data = design.model_dump(exclude_none=True)
 
     errors, _warnings, _stats = check_design(data, strict=True)
@@ -279,15 +323,33 @@ def _start_run(args, provider, request: str) -> tuple[RunLog, bool]:
 
 
 def cmd_design(args: argparse.Namespace) -> int:
+    reference = getattr(args, "reference_board", None)
+    if reference is not None:
+        from reference_board import ReferenceBoard, make_board
+
+        requirement = " ".join(args.requirement)
+        run, use_erc = _start_run(args, SimpleNamespace(name="reference_board"), requirement)
+        plan = ReferenceBoard.model_validate(reference)
+        run.write_json(run.path / "board-plan.json", plan.model_dump())
+        bom, conn = make_board(plan)
+        run.write_json(run.path / "bom.json", bom.model_dump())
+        bom, conn = make_connection_parser(bom, use_erc=use_erc, run=run)(conn.model_dump_json())
+        save = Path(args.save) if args.save else run.path / "design.json"
+        return _finish(merge_stages(bom, conn), save, Path(args.sch) if args.sch else None,
+                       run=run, use_erc=use_erc)
+
     provider = make_provider(args.provider)
     requirement = " ".join(args.requirement)
     run, use_erc = _start_run(args, provider, requirement)
+    if getattr(args, "context", None):
+        run.write_json(run.path / "conversation-context.json", args.context)
     print(f"提供方: {provider.name}")
     print(f"需求  : {requirement}\n")
 
     print("===== 02 自然语言 -> BOM =====")
     sys_p, usr_p = build_bom_request(requirement)
-    bom = call_with_retry(provider, "bom", sys_p, usr_p, parse_bom_checked, run=run)
+    progress = getattr(args, "progress", None)
+    bom = call_with_retry(provider, "bom", sys_p, usr_p, parse_bom_checked, run=run, progress=progress)
     if getattr(args, "profile", None):
         bom.meta["validation_profile"] = args.profile
         run.data["validation_profile"] = args.profile
@@ -306,7 +368,7 @@ def cmd_design(args: argparse.Namespace) -> int:
     print(f"（提示词长度 {len(usr_c)} 字符，含 {len(bom.bom)} 个器件的真实引脚表）")
     bom_final, conn = call_with_retry(
         provider, "connections", sys_c, usr_c,
-        make_connection_parser(bom, use_erc=use_erc, verbose=True, run=run), run=run,
+        make_connection_parser(bom, use_erc=use_erc, verbose=True, run=run), run=run, progress=progress,
     )
     print(f"得到 {len(conn.nets)} 个网络、{len(conn.no_connect)} 个悬空引脚、"
           f"{len(conn.erc_power_flags)} 个电源标志网络")
@@ -320,10 +382,34 @@ def cmd_design(args: argparse.Namespace) -> int:
 
 
 def cmd_revise(args: argparse.Namespace) -> int:
-    provider = make_provider(args.provider)
+    from pipeline import apply_revision
     current_path = Path(args.design)
     current = current_path.read_text(encoding="utf-8")
     current_data = load_model_json(current)
+    change = getattr(args, "value_change", None)
+    if change is not None:
+        from reference_board import VALUE
+
+        run, use_erc = _start_run(args, SimpleNamespace(name="value_change"), args.instruction)
+        run.write_json(run.path / "input-design.json", current_data)
+        ref, value = change["ref"], change["value"]
+        if not re.fullmatch(VALUE, value) or len(value) > 24:
+            raise ValueError("元件值格式无效")
+        design = Design.model_validate(current_data)
+        target = next((item for item in design.bom if item.ref == ref), None)
+        if target is None:
+            raise ValueError(f"当前 BOM 中不存在 {ref}")
+        run.write_json(run.path / "value-change.json", {"ref": ref, "before": target.value, "after": value})
+        target.value = value
+        # The operation changes a value only. Keep the saved connectivity and flags.
+        data = design.model_dump(exclude_none=True)
+        errors, _, _ = check_design(data)
+        if problems := errors + check_assertions(data):
+            raise ValueError("修改后的设计未通过校验：\n" + format_feedback(problems))
+        save = Path(args.save) if args.save else run.path / "design.json"
+        return _finish(design, save, Path(args.sch) if args.sch else None, run=run, use_erc=use_erc)
+
+    provider = make_provider(args.provider)
     run, use_erc = _start_run(args, provider, args.instruction)
     run.write_json(run.path / "input-design.json", load_model_json(current))
     print(f"提供方: {provider.name}")
@@ -331,11 +417,24 @@ def cmd_revise(args: argparse.Namespace) -> int:
     print(f"修改  : {args.instruction}\n")
 
     print("===== 05 交互修正 =====")
-    sys_r, usr_r = build_revise_request(current, args.instruction)
+    context = getattr(args, "context", None)
+    if context:
+        run.write_json(run.path / "conversation-context.json", context)
+    sys_r, usr_r = build_revise_request(current, args.instruction, context)
+
+    def parse_edit(text):
+        if provider.name != "fixture":
+            changed = apply_revision(current_data, text)
+            completed, coverage = complete_pins(changed, changed)
+            if coverage.blocking:
+                raise ValueError(format_feedback(coverage.blocking))
+            text = changed.model_copy(update={"nets": completed.nets,
+                                              "no_connect": completed.no_connect}).model_dump_json()
+        return parse_design(text, use_erc=use_erc, run=run,
+                            required_profile=current_data.get("meta", {}).get("validation_profile"))
+
     design = call_with_retry(
-        provider, "revise", sys_r, usr_r,
-        lambda text: parse_design(text, use_erc=use_erc, run=run,
-                                  required_profile=current_data.get("meta", {}).get("validation_profile")), run=run,
+        provider, "revise", sys_r, usr_r, parse_edit, run=run, progress=getattr(args, "progress", None),
     )
 
     save = Path(args.save) if args.save else run.path / "design.json"

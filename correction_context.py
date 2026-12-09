@@ -33,4 +33,7 @@ class CorrectionContext:
             return ""
         latest = self.validation_issues_history[-1]
         repeat = "\n同一问题已连续出现，请重新检查引脚归属与拓扑，不要只改网络名称。" if self.repeated_failure() else ""
-        return "\n".join(latest["issues"]) + repeat
+        prior = list(dict.fromkeys(issue for entry in self.validation_issues_history[:-1]
+                                   for issue in entry["issues"] if issue not in latest["issues"]))
+        history = ("\n之前还发现过以下问题，修复语法后仍须逐项检查：\n" + "\n".join(prior[-3:])) if prior else ""
+        return "\n".join(latest["issues"]) + repeat + history

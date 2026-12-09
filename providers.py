@@ -70,6 +70,8 @@ class OpenAICompatProvider:
         self.base_url = base_url or os.environ.get("LLM_BASE_URL") or "https://api.deepseek.com"
         self.model = model or os.environ.get("LLM_MODEL") or "deepseek-chat"
         self.temperature = temperature
+        # 所有当前阶段都要求 JSON；不支持该参数的兼容端点可显式关闭。
+        self.json_mode = os.environ.get("LLM_JSON_MODE", "true").lower() not in {"0", "false", "off"}
         self._client = None
 
         if not self.api_key:
@@ -90,6 +92,9 @@ class OpenAICompatProvider:
         return self._client
 
     def complete(self, system: str, user: str, *, step: str) -> str:
+        options = {"response_format": {"type": "json_object"}} if self.json_mode else {}
+        if self.model == "qwen4-max":
+            options["extra_body"] = {"enable_thinking": False}
         resp = self.client.chat.completions.create(
             model=self.model,
             temperature=self.temperature,
@@ -97,6 +102,7 @@ class OpenAICompatProvider:
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
+            **options,
         )
         return resp.choices[0].message.content or ""
 

@@ -1,0 +1,190 @@
+[
+  {
+    "id": "T00",
+    "tier": "基线",
+    "title": "Arduino 最小系统（外部 5V，无 USB）— 对照已知成功样例",
+    "requirement": "设计 ATmega328P-P 最小系统：外部稳压5V、16MHz晶振和负载电容、复位上拉与按键、VCC/AVCC及AREF去耦、Connector:AVR-ISP-6接口、四针UART接口。不需要USB转串口、稳压器或LED。",
+    "profile": "atmega328p_minimal",
+    "revise": "把复位上拉电阻 R1 从 10k 改为 4.7k，其他内容不变",
+    "expect": [
+      "U1 必须是 MCU_Microchip_ATmega:ATmega328P-P",
+      "16MHz 晶振 + 两只 22pF 负载电容分别接 XTAL1/XTAL2",
+      "复位：10k 上拉到 VCC + 按键到 GND",
+      "AVR-ISP-6 一只，四针 UART 一只（VCC/GND/TXD/RXD）",
+      "VCC 与 AVCC 各有去耦电容，AREF 单独电容接地"
+    ],
+    "focus": "已知成功样例，用来确认今天的环境和模型调用是否仍然稳定；跑不过说明是环境/模型问题，不是任务问题。"
+  },
+  {
+    "id": "T01",
+    "tier": "基础",
+    "title": "5V 三灯指示板（演示脚本同款）",
+    "requirement": "设计一块 5V 指示灯板：独立 5V/GND 双针电源入口，3 颗 LED 各自串联 220Ω 限流电阻，三颗 LED 的阳极接 5V、阴极分别接到 3 针控制排针，另有一颗电源指示灯。",
+    "profile": null,
+    "revise": "把三颗指示 LED 的限流电阻都从 220Ω 改成 330Ω，电源指示灯及其电阻保持不变。",
+    "expect": [
+      "1 只双针电源入口（Conn_01x02）+ 1 只 3 针控制排针",
+      "3 颗信号 LED + 3 只 220Ω 电阻 + 1 颗电源指示灯 + 1 只限流电阻",
+      "5V 与 GND 各自成网，三路控制信号互不相同",
+      "每条 LED 支路都是 电源→LED→电阻→排针，不能出现 LED 两端同网"
+    ],
+    "focus": "最快的一条链路，用来校准环境和模型；重点看覆盖率有没有把排针脚补成 no_connect。"
+  },
+  {
+    "id": "T02",
+    "tier": "基础",
+    "title": "5V→3.3V 线性稳压电源板",
+    "requirement": "设计一块 5V 转 3.3V 线性稳压电源板：独立 5V IN 双针电源入口、AMS1117-3.3 稳压器、输入侧 10uF 与 100nF 去耦、输出侧 10uF 与 100nF 去耦、3.3V/GND 双针输出排针，以及一颗 3.3V 电源指示灯和 1kΩ 限流电阻。",
+    "profile": null,
+    "revise": "把输出侧两颗电容换成 22uF 和 100nF，输入侧保持 10uF + 100nF 不变。",
+    "expect": [
+      "AMS1117-3.3 三脚：IN 接 5V、OUT 接 3.3V、GND 接地，不能接反",
+      "输入 2 颗 + 输出 2 颗去耦电容，共 4 颗",
+      "3.3V 与 5V 必须是两个不同的网络",
+      "指示灯从 3.3V 经 1k 电阻到 GND"
+    ],
+    "focus": "验证语义规则：3.3V 输出脚不能落到 5V 网，GND 脚不能接到 5V 网。"
+  },
+  {
+    "id": "T03",
+    "tier": "基础",
+    "title": "5V 有源蜂鸣器驱动板",
+    "requirement": "设计一块 5V 有源蜂鸣器驱动板：双针 5V/GND 电源入口、SS8050 NPN 三极管、1kΩ 基极电阻、1N4148 续流二极管、2 针蜂鸣器接口接在 5V 与三极管集电极之间、1 针控制信号输入排针经基极电阻接基极。",
+    "profile": null,
+    "revise": "把基极电阻从 1kΩ 改成 4.7kΩ。",
+    "expect": [
+      "NPN 三极管：发射极接 GND、集电极接蜂鸣器、基极经电阻接控制排针",
+      "续流二极管反向并联在蜂鸣器两端（阴极接 5V）",
+      "5V 与 GND 成网，控制信号单独成网",
+      "三极管三个脚不能接错（e/c/b）"
+    ],
+    "focus": "看模型对二极管方向和三极管脚位的理解；这两类错误 ERC 抓不到，只能靠断言或人工看。"
+  },
+  {
+    "id": "T04",
+    "tier": "中档",
+    "title": "NE555 无稳态方波发生器",
+    "requirement": "设计一块 5V 供电的 NE555 无稳态多谐振荡器板：NE555P、R1=1kΩ 接 VCC 与 DIS、R2=10kΩ 接 DIS 与 THR/TRIG、定时电容 100nF 接 THR/TRIG 与 GND、RESET 接 VCC、CV 经 10nF 电容接地、电源去耦 100nF，输出用 3 针排针（VCC/GND/OUT）。",
+    "profile": null,
+    "revise": "把定时电容从 100nF 改成 10nF，其他不变。",
+    "expect": [
+      "NE555P 8 个脚全部处理：VCC/GND/TRIG/THR/DIS/OUT/RESET/CV",
+      "THR 与 TRIG 短接在同一网络",
+      "DIS 上接 R1 到 VCC、下接 R2 到 THR/TRIG",
+      "RESET 接 VCC，CV 经 10nF 接地",
+      "输出 3 针排针依次为 VCC/GND/OUT"
+    ],
+    "focus": "8 脚器件最容易漏脚（RESET/CV）；看覆盖率是否把它们补成 no_connect 造成功能缺失。"
+  },
+  {
+    "id": "T05",
+    "tier": "中档",
+    "title": "5V 单路继电器模块",
+    "requirement": "设计一块 5V 单路继电器模块：双针 5V/GND 电源入口、SS8050 NPN 三极管、1kΩ 基极电阻、1N4148 续流二极管并联在继电器线圈两端、5V 线圈的 SPDT 继电器、3 针接线端子引出公共端/常开/常闭、1 针控制信号输入排针、一颗电源指示灯。",
+    "profile": null,
+    "revise": "把基极电阻从 1kΩ 改成 2.2kΩ。",
+    "expect": [
+      "Relay_SPDT 5 脚：线圈两端 + COM/NO/NC",
+      "线圈在 5V 与三极管集电极之间，续流二极管反向并联在线圈两端",
+      "触点三脚自成一组，不与线圈网络混接",
+      "3 针接线端子只接触点，不接电源"
+    ],
+    "focus": "线圈与触点是否分网；续流二极管方向；这类板最容易出现「触点接到 5V」的语义错误。"
+  },
+  {
+    "id": "T06",
+    "tier": "中档",
+    "title": "BME280 温湿度气压采集板（3.3V）",
+    "requirement": "设计一块 3.3V 的 BME280 温湿度气压采集板：5V 输入经 AMS1117-3.3 稳压、BME280、I2C 的 SDA/SCL 各用 4.7kΩ 上拉到 3.3V、CSB 接 3.3V 选择 I2C 模式、4 针 I2C 接口（3.3V/GND/SDA/SCL）、输入输出各一颗去耦电容。",
+    "profile": null,
+    "revise": "把 I2C 上拉电阻从 4.7kΩ 改成 10kΩ。",
+    "expect": [
+      "BME280 的 VDD 与 VDDIO 都接 3.3V，GND 接地",
+      "SDA/SCL 各一只上拉电阻到 3.3V（不是 5V）",
+      "CSB 接 3.3V（I2C 模式），SDO 明确处理",
+      "I2C 排针四脚依次为 3.3V/GND/SDA/SCL",
+      "5V 与 3.3V 分网"
+    ],
+    "focus": "上拉电阻接到 3.3V 还是 5V 是真实设计错误；CSB 悬空也是常见漏项。"
+  },
+  {
+    "id": "T07",
+    "tier": "硬核",
+    "title": "Arduino 最小系统（外部 5V IN，带参考契约）",
+    "requirement": "设计一块 ATmega328P-P 最小系统板：独立的 5V IN 双针电源入口供电（Value 标为 5V IN）、16MHz 晶振和两只 22pF 负载电容、10kΩ 复位上拉电阻和复位按键、VCC 与 AVCC 各一颗 100nF 去耦电容、AREF 经 100nF 电容接地、标准 AVR-ISP-6 接口、四针 UART 接口（VCC/GND/TXD/RXD）。不需要 USB 转串口、稳压器或 LED。",
+    "profile": "atmega328p_external_5v",
+    "revise": "把复位上拉电阻 R1 从 10kΩ 改成 4.7kΩ，其他内容不变。",
+    "expect": [
+      "5V IN 入口：Conn_01x02 且 Value 恰为 5V IN",
+      "AREF 独立网络 + 100nF 接地",
+      "ISP-6 引脚对应 PB3/PB4/PB5/RESET/5V/GND",
+      "UART 四针含 VCC/GND/PD1/TXD 与 PD0/RXD",
+      "VCC/AVCC 去耦至少 2 颗"
+    ],
+    "focus": "契约会逐项判分，适合观察模型在「明确列项」的需求下能走到多完整；Value 命名不对会直接失败。"
+  },
+  {
+    "id": "T08",
+    "tier": "硬核",
+    "title": "Arduino Nano 风格（USB 5V 供电 + CH340C 下载）",
+    "requirement": "设计一块 USB 供电的 ATmega328P-P 最小系统板：Micro-B USB 插座、CH340C USB 转串口下载电路、DTR 经 100nF 电容接复位、USB 的 5V 直接给系统供电且不做外部电源入口、16MHz 晶振与两只 22pF 负载电容、10kΩ 复位上拉与复位按键、VCC/AVCC 去耦、AREF 电容、AVR-ISP-6、四针 UART。",
+    "profile": "atmega328p_usb_5v_ch340c",
+    "revise": "把 DTR 串联电容从 100nF 改成 10nF。",
+    "expect": [
+      "USB_B_Micro 一只，VBUS 即系统 5V（与 VCC 同网）",
+      "CH340C 的 UD+/UD- 分别接 USB 的 D+/D-",
+      "CH340C TXD→PD0(RXD)、RXD→PD1(TXD)，交叉不能接反",
+      "CH340C 的 V3 经独立电容接地",
+      "DTR 经 100nF 串联电容接 RESET"
+    ],
+    "focus": "USB 差分对和 UART 交叉是最常见的两处错误；V3 脚漏电容 ERC 也不一定报。"
+  },
+  {
+    "id": "T09",
+    "tier": "硬核",
+    "title": "Arduino 最小系统 + 独立 5V IN + 板载 USB 下载（Micro-B + CH340C + TXU0304）",
+    "requirement": "设计一块 Arduino 最小系统板：独立 5V/GND 双针电源输入供电（Value 标为 5V IN），并带板载 USB 下载电路——Micro-B 数据插座 + CH340C + TXU0304 电平转换隔离。ATmega328P-P、16MHz 晶振与两只 22pF 负载电容、10kΩ 复位上拉与复位按键、VCC/AVCC 去耦、AREF 电容、AVR-ISP-6 接口、四针 UART 接口。USB 的 VBUS 只给 CH340C 和 TXU0304 的 A 侧供电，不能与系统 5V 合并。",
+    "profile": "atmega328p_external_5v_usb_download",
+    "revise": "把复位上拉电阻从 10kΩ 改成 4.7kΩ，其他内容不变。",
+    "expect": [
+      "5V IN 入口 + USB_B_Micro + CH340C + TXU0304PW 各一只",
+      "VBUS 与系统 5V 必须分网（这是本任务的核心）",
+      "TXU0304：A 侧 VCC/EN 接 VBUS、B 侧 VCC 接系统 VCC、GND 共地",
+      "TXD/RXD/DTR 经 TXU0304 后两侧各自分网，DTR 经电容接 RESET",
+      "CH340C 的 V3 独立电容接地；ISP-6 与四针 UART 齐全"
+    ],
+    "focus": "你给的那类需求。器件最多、最容易在「掉电隔离」和「DTR 复位」上翻车；失败时重点看 run.json 的失败项是哪一层。"
+  },
+  {
+    "id": "T10",
+    "tier": "硬核",
+    "title": "ESP32-C3 模组最小系统（USB-C + 3.3V）",
+    "requirement": "设计一块 ESP32-C3 模组最小系统板：USB-C 5V 输入、AMS1117-3.3 稳压、复位按键接 EN、BOOT 按键接 GPIO9、3.3V 去耦电容、两组 1x8 排针引出可用 GPIO、UART 下载接口。",
+    "profile": null,
+    "revise": "在 3.3V 电源上并联一颗 10uF 电容，其他不变。",
+    "expect": [
+      "ESP32-C3 模组 3V3 接 3.3V，GND 接地",
+      "AMS1117-3.3：输入 5V、输出 3.3V",
+      "EN 按键到 GND、GPIO9(BOOT) 按键到 GND，各需上拉",
+      "两组 1x8 排针，GPIO 不能重复占用",
+      "UART TX/RX 单独引出"
+    ],
+    "focus": "33 脚模组的枚举压力测试；看覆盖率是否把大量 GPIO 补成 no_connect，以及排针是否真的接上。"
+  },
+  {
+    "id": "T11",
+    "tier": "硬核",
+    "title": "STM32F103C8T6 最小系统（3.3V + SWD）",
+    "requirement": "设计一块 STM32F103C8T6 最小系统板：5V 输入经 AMS1117-3.3 稳压、8MHz 晶振与两只 20pF 负载电容、复位上拉与按键、BOOT0 经 10kΩ 下拉、SWD 四针调试接口（3.3V/SWDIO/SWCLK/GND）、两组 1x12 排针引出 GPIO、去耦电容。",
+    "profile": null,
+    "revise": "把 BOOT0 下拉电阻从 10kΩ 改成 100kΩ。",
+    "expect": [
+      "STM32F103C8Tx 的 VDD/VDDA 接 3.3V，VSS/VSSA 接地",
+      "8MHz 晶振跨接 PD0/PD1（OSC_IN/OSC_OUT）",
+      "BOOT0 经 10k 下拉到 GND",
+      "SWD 四针：3.3V/SWDIO(PA13)/SWCLK(PA14)/GND",
+      "NRST 复位上拉 + 按键"
+    ],
+    "focus": "48 脚 MCU 的电源脚分组（VDD/VDDA/VBAT）；SWD 是否只接了 PA13/PA14。"
+  }
+]

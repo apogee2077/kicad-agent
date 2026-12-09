@@ -196,6 +196,9 @@ def expand_circuit_blocks(
     new_components: list[dict] = []
     extra_nets: list[dict] = []
     layout_groups: dict[str, list[str]] = {}
+    existing_nets = [n.model_dump() for n in conn.nets]
+    generated_assertions: list[dict] = []
+    assertion_bindings: list[dict] = []
 
     for index, call in enumerate(calls, start=1):
         if not isinstance(call, dict):
@@ -208,6 +211,20 @@ def expand_circuit_blocks(
                 "请不要自己画积木内部的连线，改用积木。"
             )
         comps, nets, group = handler(call, used)
+        if kind == "led":
+            gpio = str(call["gpio"])
+            owners = [n for n in existing_nets if gpio in n["nodes"]]
+            if len(owners) > 1:
+                raise ValueError(f"LED 驱动脚 {gpio} 已属于多个网络，请先修正输入连接")
+            if owners:
+                # 只将新增负载挂到已确定的 GPIO 网络，不合并任何两个输入网络。
+                nets[0]["name"] = owners[0]["name"]
+            actual_assertion = {"kind": "series", "from": gpio,
+                                "through": comps[0]["ref"], "to": f"{comps[1]['ref']}.2"}
+            generated_assertions.append(actual_assertion)
+            assertion_bindings.append({"index": index, "type": "led", "gpio": gpio,
+                                       "resistor_ref": comps[0]["ref"], "led_ref": comps[1]["ref"]})
+            existing_nets = _merge_nets(existing_nets, nets)
         new_components.extend(comps)
         extra_nets.extend(nets)
         layout_groups.setdefault(group, []).extend(c["ref"] for c in comps)
@@ -219,6 +236,7 @@ def expand_circuit_blocks(
     for group, refs in layout_groups.items():
         blocks[group] = [*blocks.get(group, []), *refs]
     new_bom.blocks = blocks
+    new_bom.meta["circuit_block_bindings"] = assertion_bindings
 
     # 合并网络。
     # 注意用 model_construct 跳过「网络至少 2 个引脚」的校验：
@@ -228,4 +246,23 @@ def expand_circuit_blocks(
     merged = _merge_nets([n.model_dump() for n in conn.nets], extra_nets)
     new_conn = conn.model_copy(deep=True)
     new_conn.nets = [Net.model_construct(name=n["name"], nodes=n["nodes"]) for n in merged]
+    # LED 拓扑和真实位号由程序展开。模型不知道生成的电阻/LED 最终位号，
+    # 因此它对该 GPIO 输出的 series 断言可能把复位 R1 错认成 LED 电阻。
+    # 以真实展开后自动生成的断言为准，保留其他独立断言。
+    model_assertions = []
+    resolved = []
+    for assertion in new_conn.assertions:
+        binding = next((a for a in generated_assertions
+                        if assertion.get("kind") == "series"
+                        and assertion.get("from") == a["from"]
+                        and assertion.get("to") in {a["to"], "D.2", "LED.2"}), None)
+        if binding:
+            # 只替换明确指向本积木内部 LED 的断言；其他断言全部保留并校验。
+            if assertion != binding:
+                resolved.append({"model": assertion, "applied": binding})
+        else:
+            model_assertions.append(assertion)
+    new_conn.assertions = [*model_assertions, *generated_assertions]
+    if resolved:
+        new_bom.meta["block_assertion_resolution"] = resolved
     return new_bom, new_conn

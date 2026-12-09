@@ -47,7 +47,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from device_rules import check_reference_design
+from device_rules import check_device_topology, check_reference_design
 from pin_rules import check_pin_semantics
 from symbol_lib import PinInfo, load_symbol, symbol_pin_details, symbol_pins
 
@@ -186,6 +186,7 @@ def check_design(data: dict, *, strict: bool = True) -> tuple[list[str], list[st
     semantic_errors = check_pin_semantics(pin_info, placement)
     errors.extend(semantic_errors)
     errors.extend(check_reference_design(data, pin_table))
+    errors.extend(check_device_topology(data, pin_table))
 
     # 普通无源二端器件被旁路：即使模型没有主动声明 series，也应被检查。
     checked_symbols = {"R", "R_Small", "C", "C_Small", "C_Polarized", "C_Polarized_Small",

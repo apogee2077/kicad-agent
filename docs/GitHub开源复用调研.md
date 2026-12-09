@@ -171,3 +171,19 @@ GitHub README 的功能和性能宣称不计入本项目实验结果。
 报告分别说明复用模块和本项目工作：需求到结构化设计的适配、真实 KiCad 符号映射、
 引脚冲突判定、校验反馈闭环、对照实验与局限分析。代码复用本身无需被掩饰，
 但不能把上游已有能力写成本项目独创，也不能把待接入计划写成已完成结果。
+
+## 7. NiceGUI 工作台（2026-12-08 已接入）
+
+- 来源：<https://github.com/zauberzeug/nicegui>，MIT。
+- 方式：直接依赖 `nicegui>=4.1,<5`；本机安装验收版本 4.1.0。
+- 参考：官方 `examples/chat_with_ai/main.py` 的聊天组件组织；未引入其中 LangChain 依赖，未复制对方整套 Agent。
+- 本地：`gui.py` 呈现会话与设计，`conversation.py` / `workbench_tools.py` / `workbench_worker.py` 执行业务。
+- 用户可输入自由需求并连续修改；Arduino 只作回归案例。离线浏览器测试仅证明界面链路。
+- `roboalchemist/kicad-agent` 仅作工作台与版本组织参考，未复制代码，未继承或声称其 PCB 能力。
+- 架构与验证记录：[可视化工作台开发.md](可视化工作台开发.md)。
+
+## 8. Konnect-EDA 与 Freerouting（2026-12-09）
+
+从 Konnect-EDA 工具目录核对放置、DSN 导出、SES 导入和 DRC 的职责边界，从旧版 Konnect 接线源码参考以器件和引脚定位修改目标。对应本地实现为 `pcb_board.py`、`pcb_pipeline.py` 和 `pipeline.py` 的局部修改。生成和检查使用 KiCad 官方接口，板上几何与校验报告归属原理图版本。当前 Konnect-EDA 后端没有被复制或引入项目。[Konnect-EDA 工具目录](https://github.com/Orchis-ai-LLC/Konnect-EDA/blob/main/tool-directory.md) · [旧版 Konnect 接线源码](https://github.com/mixelpixx/Konnect/blob/676efce43c9779f9f9e59a9181cb0746c6452650/crates/konnect-core/src/tools/sch_wiring.rs)
+
+Freerouting CLI 2.6.0 是实际运行依赖，经本地 DSN/SES 交换文件，仅由 KiCad DRC 决定是否发布 PCB。KiCad 原理图路径没有新增这一依赖。[Freerouting CLI 2.6.0](https://github.com/freerouting/freerouting/releases/tag/v2.6.0)

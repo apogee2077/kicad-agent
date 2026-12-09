@@ -90,6 +90,9 @@ CONCEPT_HINTS: dict[str, tuple[str, ...]] = {
     "驱动": ("driver",),
 }
 
+USB_SERIAL_HINTS = ("usb-ttl", "usb串口", "usb转串口", "usb 转串口", "usb下载", "usb 下载", "usb-serial", "usb serial")
+USB_DATA_CONNECTOR_TERMS = ("usb_b", "usb_b_micro", "usb_c_receptacle_usb2.0_16p")
+
 #: 无论需求是什么都先给模型看的基础件（种子，不是白名单）
 SEED_PAIRS: tuple[tuple[str, str], ...] = tuple((lib, sym) for lib, sym, _ in CATALOG)
 
@@ -279,6 +282,8 @@ def _terms_for(requirement: str) -> list[str]:
     for concept, english in CONCEPT_HINTS.items():
         if concept in lowered:
             terms.extend(english)
+    if any(hint in lowered for hint in USB_SERIAL_HINTS):
+        terms.extend(USB_DATA_CONNECTOR_TERMS)
     # 需求里直接出现的英文单词也拿去检索
     terms.extend(re.findall(r"[a-z][a-z0-9_]{2,}", lowered))
     seen: set[str] = set()

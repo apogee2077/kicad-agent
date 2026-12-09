@@ -10,14 +10,132 @@ from __future__ import annotations
 import re
 
 ATMEGA_SYMBOL = ("MCU_Microchip_ATmega", "ATmega328P-P")
-PORT_FUNCTIONS = {"PB3": "MOSI", "PB4": "MISO", "PB5": "SCK", "PD0": "RXD", "PD1": "TXD"}
-PROFILES = ("atmega328p_minimal",)
+ATMEGA_SYMBOLS = {ATMEGA_SYMBOL, ("MCU_Microchip_ATmega", "ATmega328P-A")}
+PORT_FUNCTIONS = {"PB3": "MOSI", "PB4": "MISO", "PB5": "SCK", "PD0": "RXD", "PD1": "TXD",
+                  "PB6": "XTAL1", "PB7": "XTAL2"}
+EXTERNAL_5V_PROFILE = "atmega328p_external_5v"
+USB_5V_PROFILE = "atmega328p_usb_5v_ch340c"
+EXTERNAL_USB_PROFILE = "atmega328p_external_5v_usb_download"
+PROFILES = ("atmega328p_minimal", EXTERNAL_5V_PROFILE, USB_5V_PROFILE, EXTERNAL_USB_PROFILE)
+CH340_USB_UART = {("Interface_USB", "CH340G"), ("Interface_USB", "CH340C")}
 
 
 def port_functions(lib: str, symbol: str, pins: dict[str, str]) -> dict[str, str]:
-    if (lib, symbol) != ATMEGA_SYMBOL:
+    if (lib, symbol) not in ATMEGA_SYMBOLS:
         return {}
-    return {number: PORT_FUNCTIONS[name] for number, name in pins.items() if name in PORT_FUNCTIONS}
+    return {number: PORT_FUNCTIONS[token] for number, name in pins.items()
+            for token in re.split(r"[/~{}]+", name) if token in PORT_FUNCTIONS}
+
+
+def check_device_topology(data: dict, pin_table: dict[str, dict[str, str]]) -> list[str]:
+    """保守的器件契约：被放入 BOM 的晶振须接线，显式 ISP 必须接实际 SPI 端口。
+
+    不依赖网络名，也不自动启用 Arduino 示例模板；无法唯一定位主控时不猜测。
+    """
+    bom = data.get("bom", [])
+    mapping = {node: net["name"] for net in data.get("nets", []) for node in net["nodes"]}
+    errors = []
+    errors.extend(check_regulator_selection(bom))
+    for item in bom:
+        if item.get("lib") != "Regulator_Linear":
+            continue
+        for number, name in pin_table.get(item["ref"], {}).items():
+            if name.upper() == "ADJ" and f"{item['ref']}.{number}" not in mapping:
+                errors.append(f"稳压器调节脚悬空: {item['ref']}.{number} (ADJ) 必须按可调稳压器方案连接反馈网络；"
+                              "若器件为固定输出型号，应选择匹配的固定输出符号并接好 GND")
+    crystals = [c for c in bom if c.get("lib") == "Device" and c.get("symbol") in {"Crystal", "Crystal_GND2"}]
+    for crystal in crystals:
+        ref = crystal["ref"]
+        a, b = mapping.get(f"{ref}.1"), mapping.get(f"{ref}.2")
+        if a is None or b is None or a == b:
+            errors.append(f"晶振连接错误: {ref}.1 / {ref}.2 必须接到两个不同网络，"
+                          "不能悬空、标 no_connect 或短接；外接晶振两端应分别接振荡器两端")
+    mcus = [c for c in bom if (c.get("lib"), c.get("symbol")) in ATMEGA_SYMBOLS]
+    errors.extend(check_ch340_connections(bom, mapping, pin_table, mcus))
+    if len(mcus) != 1:
+        return errors
+    mcu = mcus[0]
+    ref = mcu["ref"]
+    pins = pin_table.get(ref, {})
+    ports = {token: f"{ref}.{number}" for number, name in pins.items()
+             for token in re.split(r"[/~{}]+", name) if token}
+    # AVR 的标准晶振端口在 KiCad 中简写为 PB6/PB7；按当前封装查号。
+    oscillator = [mapping.get(ports.get(p)) for p in ("PB6", "PB7")]
+    if len(crystals) == 1 and all(p in ports for p in ("PB6", "PB7")):
+        crystal = crystals[0]["ref"]
+        electrode = [mapping.get(f"{crystal}.{p}") for p in ("1", "2")]
+        if (not all(oscillator) or len(set(oscillator)) != 2
+                or set(electrode) != set(oscillator)):
+            errors.append(f"ATmega328P 外部晶振: {crystal} 两端须分别连接 "
+                          f"{ports['PB6']} (PB6/XTAL1) 与 {ports['PB7']} (PB7/XTAL2)，"
+                          "不能将 XTAL1 与 XTAL2 合成同网，也不能遗漏晶振")
+    for header in bom:
+        is_isp = ((header.get("lib"), header.get("symbol")) == ("Connector", "AVR-ISP-6") or
+                  (str(header.get("lib", "")).startswith("Connector") and
+                   re.search(r"\b(?:ICSP|ISP)\b", str(header.get("value", "")), re.IGNORECASE)))
+        if not is_isp:
+            continue
+        header_ref = header["ref"]
+        connected = {net for node, net in mapping.items() if node.startswith(header_ref + ".")}
+        for port in ("PB3", "PB4", "PB5"):
+            node = ports.get(port)
+            if node and (mapping.get(node) is None or mapping[node] not in connected):
+                errors.append(f"ATmega328P ISP: {header_ref} 必须引出 {node} "
+                              f"({port}/{PORT_FUNCTIONS[port]})，不能用 PB0/PB1/PB2 替代 SPI")
+    return errors
+
+
+def check_ch340_connections(bom: list[dict], mapping: dict[str, str],
+                            pin_table: dict[str, dict[str, str]], mcus: list[dict]) -> list[str]:
+    """Require USB data nets and reject directly crossed USB or reversed UART wiring."""
+    bridges = [item for item in bom if (item.get("lib"), item.get("symbol")) in CH340_USB_UART]
+    receptacles = [item for item in bom if item.get("lib") == "Connector"
+                   and item.get("symbol", "").startswith("USB_")]
+    errors = []
+    for bridge in bridges:
+        ref = bridge["ref"]
+        pins = {name: f"{ref}.{number}" for number, name in pin_table.get(ref, {}).items()}
+        if not {"UD+", "UD-", "TXD", "RXD"} <= pins.keys():
+            continue
+        positive, negative = (mapping.get(pins[name]) for name in ("UD+", "UD-"))
+        if not positive or not negative or positive == negative:
+            errors.append(f"USB 数据连接错误: {pins['UD+']} (UD+) 与 {pins['UD-']} (UD−) "
+                          "须各自接入独立的数据网络，不能悬空或短接")
+        if len(bridges) == len(receptacles) == 1:
+            usb_ref = receptacles[0]["ref"]
+            usb_pins = pin_table.get(usb_ref, {})
+            for signal, wrong_net in (("D+", negative), ("D-", positive)):
+                nodes = [f"{usb_ref}.{number}" for number, name in usb_pins.items() if name == signal]
+                if usb_pins and not any(mapping.get(node) for node in nodes):
+                    errors.append(f"USB 数据接口错误: {usb_ref} 必须引出并连接 {signal}，仅供电插座无法连接 {ref}")
+                for node in nodes:
+                    if wrong_net and mapping.get(node) == wrong_net:
+                        errors.append(f"USB 数据极性错误: {node} ({signal}) 与 {ref} 的反极性数据脚直接同网")
+        if len(bridges) == len(mcus) == 1:
+            mcu = mcus[0]
+            mcu_ref = mcu["ref"]
+            functions = port_functions(mcu["lib"], mcu["symbol"], pin_table.get(mcu_ref, {}))
+            uart = {name: f"{mcu_ref}.{number}" for number, name in functions.items()}
+            for signal, target in (("TXD", "RXD"), ("RXD", "TXD")):
+                net = mapping.get(pins[signal])
+                if net and net == mapping.get(uart.get(signal)):
+                    errors.append(f"UART 方向错误: {pins[signal]} ({signal}) 与 {uart[signal]} ({signal}) 直接同网，"
+                                  f"请将 {ref} 的 {signal} 接到 {mcu_ref} 的 {target}")
+    return errors
+
+
+def check_regulator_selection(bom: list[dict]) -> list[str]:
+    errors = []
+    for item in bom:
+        if item.get("lib") != "Regulator_Linear" or item.get("symbol") != "AMS1117":
+            continue
+        match = re.search(r"AMS1117[- ](1\.2|1\.5|1\.8|2\.5|3\.3|5\.0)(?!\d)",
+                          str(item.get("value", "")), re.IGNORECASE)
+        if match:
+            expected = "AMS1117-" + match.group(1)
+            errors.append(f"{item['ref']} 型号与符号不符: value 是 {expected} 固定输出型，"
+                          f"symbol=AMS1117 是带 ADJ 的可调型；请使用 Regulator_Linear:{expected}，其 1 脚为 GND")
+    return errors
 
 
 def check_reference_design(data: dict, pin_table: dict[str, dict[str, str]]) -> list[str]:
@@ -66,7 +184,79 @@ def check_reference_design(data: dict, pin_table: dict[str, dict[str, str]]) -> 
         first, second = mapping.get(f"{item['ref']}.1"), mapping.get(f"{item['ref']}.2")
         return a is not None and b is not None and a != b and {first, second} == {a, b}
 
+    if profile in (EXTERNAL_5V_PROFILE, USB_5V_PROFILE, EXTERNAL_USB_PROFILE):
+        aref = mapping.get(mcu_pin("AREF"))
+        if aref is None or aref in (supply, ground):
+            errors.append("参考契约要求 AREF 有独立网络并通过电容接地")
+    if profile in (EXTERNAL_5V_PROFILE, EXTERNAL_USB_PROFILE):
+        inputs = [c for c in bom if (c.get("lib"), c.get("symbol"), c.get("value")) ==
+                  ("Connector_Generic", "Conn_01x02", "5V IN")]
+        if len(inputs) != 1:
+            errors.append("外部供电契约要求独立的双针 5V IN 电源入口")
+        else:
+            inlet = inputs[0]["ref"]
+            same(f"{inlet}.2", f"{ref}.8", "电源入口 GND")
+            incoming = mapping.get(f"{inlet}.1")
+            if not incoming or not supply or (incoming != supply and not any(
+                (c.get("lib"), c.get("symbol")) == ("Device", "D_Schottky")
+                and mapping.get(f"{c['ref']}.2") == incoming and mapping.get(f"{c['ref']}.1") == supply
+                for c in bom
+            )):
+                errors.append("5V IN 的正端必须直接连接 VCC，或通过正向串联肖特基二极管供电")
+
     caps = [c for c in bom if c.get("lib") == "Device" and c.get("symbol") in {"C", "C_Small"}]
+    if profile in (USB_5V_PROFILE, EXTERNAL_USB_PROFILE):
+        receptacles = [c for c in bom if (c.get("lib"), c.get("symbol")) == ("Connector", "USB_B_Micro")]
+        converters = [c for c in bom if (c.get("lib"), c.get("symbol")) == ("Interface_USB", "CH340C")]
+        if len(receptacles) != 1 or len(converters) != 1:
+            errors.append("USB 下载契约要求一个 Micro-B 数据插座和一个 CH340C")
+        else:
+            j, u = receptacles[0]["ref"], converters[0]["ref"]
+            usb = {n: f"{j}.{p}" for p, n in pin_table.get(j, {}).items()}
+            bridge = {n.strip("~{}"): f"{u}.{p}" for p, n in pin_table.get(u, {}).items()}
+            for a, b, label in (
+                (usb.get("VBUS"), bridge.get("VCC"), "CH340C 供电"),
+                (usb.get("GND"), f"{ref}.8", "USB 共地"),
+                (bridge.get("GND"), f"{ref}.8", "CH340C 共地"),
+                (usb.get("D+"), bridge.get("UD+"), "USB D+"),
+                (usb.get("D-"), bridge.get("UD-"), "USB D−"),
+            ):
+                same(a, b, label)
+            dtr = bridge.get("DTR")
+            if profile == USB_5V_PROFILE:
+                same(usb.get("VBUS"), mcu_pin("VCC"), "USB VBUS 供电")
+                same(bridge.get("TXD"), mcu_pin("PD0"), "CH340C TXD → MCU RXD")
+                same(bridge.get("RXD"), mcu_pin("PD1"), "CH340C RXD ← MCU TXD")
+            else:
+                vbus = mapping.get(usb.get("VBUS"))
+                inputs = [c for c in bom if c.get("value") == "5V IN"]
+                inlet = mapping.get(f"{inputs[0]['ref']}.1") if len(inputs) == 1 else None
+                if not vbus or vbus in (supply, ground, inlet):
+                    errors.append("外部供电 USB 下载契约：VBUS 必须与系统电源、外部电源入口分网")
+                translators = [c for c in bom if (c.get("lib"), c.get("symbol")) ==
+                               ("Logic_LevelTranslator", "TXU0304PW")]
+                if len(translators) != 1:
+                    errors.append("外部供电 USB 下载契约要求 TXU0304 隔离掉电侧的串口与复位信号")
+                else:
+                    t = translators[0]["ref"]
+                    for number, target, label in (
+                        ("1", usb.get("VBUS"), "译码器 A 侧 VCC"), ("8", usb.get("VBUS"), "译码器使能"),
+                        ("14", mcu_pin("VCC"), "译码器 B 侧 VCC"), ("7", f"{ref}.8", "译码器 GND"),
+                        ("2", bridge.get("TXD"), "CH340C TXD"), ("13", mcu_pin("PD0"), "MCU RXD"),
+                        ("5", bridge.get("RXD"), "CH340C RXD"), ("10", mcu_pin("PD1"), "MCU TXD"),
+                        ("3", bridge.get("DTR"), "CH340C DTR"),
+                    ):
+                        same(f"{t}.{number}", target, label)
+                    dtr = f"{t}.12"
+                    signals = [bridge.get("TXD"), mcu_pin("PD0"), bridge.get("RXD"), mcu_pin("PD1"),
+                               bridge.get("DTR"), dtr]
+                    if len({mapping.get(node) for node in signals} - {None, supply, vbus, ground}) != 6:
+                        errors.append("外部供电 USB 下载契约：TX/RX/DTR 隔离器两侧必须各自分网")
+            v3 = mapping.get(bridge.get("V3"))
+            if v3 in (supply, ground, mapping.get(usb.get("VBUS"))) or not any(bridges(c, v3, ground) for c in caps):
+                errors.append("USB 下载契约要求 CH340C 的 V3 经独立电容接地")
+            if not any(bridges(c, mapping.get(dtr), reset) for c in caps):
+                errors.append("USB 下载契约要求 DTR 经串联电容接 RESET")
     if len([c for c in caps if bridges(c, supply, ground)]) < 2:
         errors.append("参考契约 VCC/AVCC 去耦: 电源与地之间至少需要两个去耦电容")
     if not any(bridges(c, mapping.get(mcu_pin("AREF")), ground) for c in caps):

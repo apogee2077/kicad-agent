@@ -27,6 +27,7 @@ class RunLog:
             "command": command, "request": request, "started_utc": stamp,
             "provider": provider.name, "model": getattr(provider, "model", None),
             "temperature": getattr(provider, "temperature", None),
+            "json_mode": getattr(provider, "json_mode", None),
             "code_commit": commit, "working_tree_dirty": dirty,
             "status": "running", "erc": "not_run", "attempts": [], "checks": [],
         }

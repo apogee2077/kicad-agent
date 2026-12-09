@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import math
 import uuid as _uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from kiutils.items.common import Effects, Font, Position, Property
@@ -43,7 +43,7 @@ from kiutils.schematic import Schematic, SchematicSymbol
 from kiutils.schematic import Symbol as SchSymbol
 from kiutils.schematic import SymbolProjectInstance, SymbolProjectPath
 
-from symbol_lib import load_symbol, symbol_pins
+from symbol_lib import load_symbol
 
 GRID = 1.27          # 原理图网格（mm），KiCad 默认
 STUB_LEN = 2.54      # 引脚外引导线长度
@@ -122,30 +122,16 @@ class PinPlacement:
         return self.x + self.dx * STUB_LEN, self.y + self.dy * STUB_LEN
 
 
-@dataclass
-class PlacedSymbol:
-    ref: str
-    lib: str
-    symbol_name: str
-    value: str
-    footprint: str
-    x: float
-    y: float
-    angle: int
-    pins: dict[str, PinPlacement] = field(default_factory=dict)
-
-
 # ---------------------------------------------------------------- 元件放置
 
-def _rotated_pin_extent(sym, angle: int) -> tuple[float, float, float, float]:
+def _rotated_pin_extent(pins, angle: int) -> tuple[float, float, float, float]:
     """返回旋转后引脚坐标的 (minx, maxx, miny, maxy)。"""
     xs: list[float] = []
     ys: list[float] = []
-    for unit in sym.units:
-        for pin in unit.pins:
-            rx, ry = rotate_point(pin.position.X, pin.position.Y, angle)
-            xs.append(rx)
-            ys.append(ry)
+    for pin in pins:
+        rx, ry = rotate_point(pin.position.X, pin.position.Y, angle)
+        xs.append(rx)
+        ys.append(ry)
     if not xs:
         return 0.0, 0.0, 0.0, 0.0
     return min(xs), max(xs), min(ys), max(ys)
@@ -184,29 +170,28 @@ def _to_sch_symbol(src, lib_name: str) -> SchSymbol:
     )
 
 
+def _unit_pins(symbol, unit_number):
+    return [pin for unit in symbol.units
+            if unit.unitId in (0, unit_number) and unit.styleId in (0, 1)
+            for pin in unit.pins]
+
+
 def place_symbol(lib: str, symbol_name: str, ref: str, value: str, footprint: str,
-                 x: float, y: float, angle: int, sch: Schematic, project: str) -> PlacedSymbol:
-    sym = load_symbol(lib, symbol_name)
-
-    placed = PlacedSymbol(
-        ref=ref, lib=lib, symbol_name=symbol_name, value=value,
-        footprint=footprint, x=x, y=y, angle=angle,
-    )
-
-    for unit in sym.units:
-        for pin in unit.pins:
-            num = str(pin.number)
-            px, py = to_schematic(pin.position.X, pin.position.Y, x, y, angle)
-            dx, dy = outward_direction(pin.position.angle, angle)
-            # 同一个引脚可能同时出现在 unit 0 与具体 unit 中，以后者为准
-            placed.pins[num] = PinPlacement(num, pin.name, px, py, dx, dy)
+                 x: float, y: float, angle: int, sch: Schematic, project: str,
+                 unit_number: int, pins) -> dict[str, PinPlacement]:
+    placed = {}
+    for pin in pins:
+        num = str(pin.number)
+        px, py = to_schematic(pin.position.X, pin.position.Y, x, y, angle)
+        dx, dy = outward_direction(pin.position.angle, angle)
+        placed[num] = PinPlacement(num, pin.name, px, py, dx, dy)
 
     sch.schematicSymbols.append(SchematicSymbol(
         libraryNickname=lib,
         entryName=symbol_name,
         libName=None,
         position=Position(X=x, Y=y, angle=angle),
-        unit=1,
+        unit=unit_number,
         inBom=True,
         onBoard=True,
         dnp=False,
@@ -218,11 +203,11 @@ def place_symbol(lib: str, symbol_name: str, ref: str, value: str, footprint: st
             _make_property("Footprint", footprint, x, y, hide=True),
             _make_property("Datasheet", "~", x, y, hide=True),
         ],
-        pins={num: new_uuid() for num in placed.pins},
+        pins={num: new_uuid() for num in placed},
         instances=[SymbolProjectInstance(
             name=project,
             paths=[SymbolProjectPath(
-                sheetInstancePath=f"/{sch.uuid}", reference=ref, unit=1,
+                sheetInstancePath=f"/{sch.uuid}", reference=ref, unit=unit_number,
             )],
         )],
     ))
@@ -269,16 +254,14 @@ def build_schematic(design: dict[str, Any], *, project: str = "kicad-agent") -> 
     angles = design.get("symbol_angles") or {}
 
     blocks = design.get("blocks") or {"all": list(bom)}
-    ordered: list[str] = []
-    for refs in blocks.values():
-        ordered.extend(r for r in refs if r in bom)
-    ordered.extend(r for r in bom if r not in ordered)   # 兜底：未分块的器件
+    ordered = dict.fromkeys(ref for refs in blocks.values() for ref in refs if ref in bom)
+    ordered.update(dict.fromkeys(bom))
 
     sch = Schematic()
     sch.uuid = new_uuid()
     sch.version = SCH_VERSION
 
-    placed: dict[str, PlacedSymbol] = {}
+    placed: dict[str, dict[str, list[PinPlacement]]] = {}
     emitted_libs: set[str] = set()
 
     cursor_x = MARGIN_LEFT
@@ -287,7 +270,7 @@ def build_schematic(design: dict[str, Any], *, project: str = "kicad-agent") -> 
 
     for ref in ordered:
         item = bom[ref]
-        angle = int(angles.get(ref, 0))
+        angle = int(angles.get(ref, item.get("rotation", 0)))
         sym = load_symbol(item["lib"], item["symbol"])
 
         # 同一 lib:symbol 只内嵌一次
@@ -296,25 +279,27 @@ def build_schematic(design: dict[str, Any], *, project: str = "kicad-agent") -> 
             sch.libSymbols.append(_to_sch_symbol(sym, item["lib"]))
             emitted_libs.add(lib_key)
 
-        minx, maxx, miny, maxy = _rotated_pin_extent(sym, angle)
-        width = maxx - minx
-        height = maxy - miny
-
-        if cursor_x + width > MARGIN_LEFT + 380:      # 换行
-            cursor_x = MARGIN_LEFT
-            row_top += row_height + ROW_GAP
-            row_height = 0.0
-
-        sx = snap(cursor_x - minx)
-        sy = snap(row_top + maxy)                     # 使引脚 bbox 顶边对齐 row_top
-
-        placed[ref] = place_symbol(
-            item["lib"], item["symbol"], ref, item.get("value", ""),
-            item.get("footprint", ""), sx, sy, angle, sch, project,
-        )
-
-        cursor_x += width + SYMBOL_GAP
-        row_height = max(row_height, height)
+        units = sorted({unit.unitId for unit in sym.units if unit.unitId > 0}) or [1]
+        placed[ref] = {}
+        for unit_number in units:
+            pins = _unit_pins(sym, unit_number)
+            minx, maxx, miny, maxy = _rotated_pin_extent(pins, angle)
+            width = maxx - minx
+            height = maxy - miny
+            if cursor_x + width > MARGIN_LEFT + 380:
+                cursor_x = MARGIN_LEFT
+                row_top += row_height + ROW_GAP
+                row_height = 0.0
+            sx = snap(cursor_x - minx)
+            sy = snap(row_top + maxy)
+            unit_positions = place_symbol(
+                item["lib"], item["symbol"], ref, item.get("value", ""),
+                item.get("footprint", ""), sx, sy, angle, sch, project, unit_number, pins,
+            )
+            for number, position in unit_positions.items():
+                placed[ref].setdefault(number, []).append(position)
+            cursor_x += width + SYMBOL_GAP
+            row_height = max(row_height, height)
 
     # ---- 网络：每引脚一根 stub + 一个同名 label ----
     endpoint_owner: dict[tuple[float, float], str] = {}
@@ -325,11 +310,12 @@ def build_schematic(design: dict[str, Any], *, project: str = "kicad-agent") -> 
             if ref not in placed:
                 warnings.append(f"网络 {net_name}: 未知器件 {ref}")
                 continue
-            pin = placed[ref].pins.get(pin_num)
-            if pin is None:
+            positions = placed[ref].get(pin_num)
+            if positions is None:
                 warnings.append(f"网络 {net_name}: {ref} 无引脚 {pin_num}")
                 continue
-            attach_stub_and_label(sch, net_name, pin, endpoint_owner, warnings)
+            for pin in positions:
+                attach_stub_and_label(sch, net_name, pin, endpoint_owner, warnings)
 
     # ---- ERC 电源标志 ----
     # +5V / +3V3 / GND 上挂着电源输入脚，但没有任何「电源输出」去驱动它们，
@@ -351,20 +337,21 @@ def build_schematic(design: dict[str, Any], *, project: str = "kicad-agent") -> 
         flag = place_symbol(
             "power", "PWR_FLAG", f"#FLG{flag_idx:02d}", "PWR_FLAG", "",
             snap(MARGIN_LEFT + (flag_idx - 1) * SYMBOL_GAP * 2), flag_y, 0, sch, project,
+            1, _unit_pins(load_symbol("power", "PWR_FLAG"), 1),
         )
-        attach_stub_and_label(sch, net_name, flag.pins["1"], endpoint_owner, warnings)
+        attach_stub_and_label(sch, net_name, flag["1"], endpoint_owner, warnings)
 
     # ---- 悬空引脚标记 ----
     for node in design.get("no_connect", []):
         ref, pin_num = node.rsplit(".", 1)
-        if ref not in placed or pin_num not in placed[ref].pins:
+        if ref not in placed or pin_num not in placed[ref]:
             warnings.append(f"no_connect: 无效节点 {node}")
             continue
-        pin = placed[ref].pins[pin_num]
-        sch.noConnects.append(NoConnect(
-            position=Position(X=pin.x, Y=pin.y, angle=0),
-            uuid=new_uuid(),
-        ))
+        for pin in placed[ref][pin_num]:
+            sch.noConnects.append(NoConnect(
+                position=Position(X=pin.x, Y=pin.y, angle=0),
+                uuid=new_uuid(),
+            ))
 
     # ---- 自动选纸：内容不能跑到图纸外面 ----
     if sch.labels:

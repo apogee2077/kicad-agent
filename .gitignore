@@ -5,6 +5,8 @@ env/
 
 # === 生成物（脚本可随时重建） ===
 out/
+playwright-report/
+test-results/
 *.net
 *.kicad_prl
 *-bom.csv

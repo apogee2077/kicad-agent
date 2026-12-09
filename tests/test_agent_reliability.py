@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import agent
 import erc
 import validate_design
-from pipeline import parse_connections
+from pipeline import apply_revision, parse_connections
 from device_rules import check_reference_design, port_functions
 from run_log import RunLog
 from symbol_lib import PinInfo
@@ -43,6 +43,13 @@ class ConnectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "JSON 键重复"):
             parse_connections('{"pin_nets":{"U1.7":"+5V","U1.7":"GND"}}')
 
+    def test_single_wrapped_connection_only(self):
+        mapped = {"pin_nets": {"J1.1": "IN", "R1.1": "IN"}}
+        self.assertEqual(parse_connections(json.dumps([mapped])), parse_connections(json.dumps(mapped)))
+        for reply in ([mapped, mapped], [{"bom": []}], {**mapped, "bom": []}):
+            with self.subTest(reply=reply), self.assertRaises(ValueError):
+                parse_connections(json.dumps(reply))
+
     def test_conflicts_and_unknown_pins_are_not_discarded(self):
         payloads = [
             {"pin_nets": {"U1.1": "A", "R1.1": "A"}, "no_connect": ["U1.1"]},
@@ -53,6 +60,40 @@ class ConnectionTests(unittest.TestCase):
         for payload in payloads:
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 parse_connections(json.dumps(payload))
+
+
+class RevisionTests(unittest.TestCase):
+    def test_replacing_connector_removes_obsolete_pin_and_preserves_other_nets(self):
+        original = {
+            "bom": [{"ref": "J1", "lib": "Connector_Generic", "symbol": "Conn_01x03"},
+                    {"ref": "R1", "lib": "Device", "symbol": "R", "value": "10k"}],
+            "nets": [{"name": "IN", "nodes": ["J1.3", "R1.1"]},
+                     {"name": "OUT", "nodes": ["J1.2", "R1.2"]}],
+            "no_connect": ["J1.1"],
+        }
+        edit = {"components": {"J1": {"symbol": "Conn_01x02"}}, "pin_nets": {"J1.1": "IN"}}
+        with patch("pipeline.load_symbol"), patch("pipeline.symbol_pins", return_value={"1": "~", "2": "~"}):
+            revised = apply_revision(original, json.dumps(edit))
+            self.assertEqual({n.name: set(n.nodes) for n in revised.nets},
+                             {"IN": {"J1.1", "R1.1"}, "OUT": {"J1.2", "R1.2"}})
+            self.assertFalse(revised.no_connect)
+            edit["pin_nets"]["J1.3"] = "IN"
+            with self.assertRaisesRegex(ValueError, r"J1\.3"):
+                apply_revision(original, json.dumps(edit))
+        self.assertIn("J1.3", original["nets"][0]["nodes"])
+
+    def test_adding_component_requires_valid_reference_and_complete_connections(self):
+        fixture = Path(__file__).resolve().parent.parent / "fixtures/revise.json"
+        design = json.loads(fixture.read_text(encoding="utf-8"))
+        addition = {"components": {"C99": {"lib": "Device", "symbol": "C", "value": "100nF",
+                                               "footprint": "Capacitor_SMD:C_0805_2012Metric"}}}
+        with patch("pipeline.load_symbol"), patch("pipeline.symbol_pins", return_value={"1": "~", "2": "~"}):
+            with self.assertRaisesRegex(ValueError, "新增器件必须显式连接"):
+                apply_revision(design, json.dumps(addition))
+            addition["pin_nets"] = {"C99.1": "+5V", "C99.2": "GND"}
+            updated = apply_revision(design, json.dumps(addition))
+            self.assertIn("C99.1", {node for net in updated.nets for node in net.nodes})
+            self.assertIn("C99", {item.ref for item in updated.bom})
 
 
 class ErcTests(unittest.TestCase):
@@ -137,7 +178,8 @@ class RunLogTests(unittest.TestCase):
             self.assertTrue((run.path / "connections-01/response.txt").exists())
             self.assertTrue((run.path / "connections-02/response.txt").exists())
             retry = json.loads((run.path / "connections-02/request.json").read_text(encoding="utf-8"))
-            self.assertIn("invalid output", retry["user"])
+            self.assertIn("上次回答缺少可用的接线对象", retry["user"])
+            self.assertNotIn("invalid output", retry["user"])
             for path in run.path.rglob("*"):
                 if path.is_file():
                     self.assertNotIn("SECRET", path.read_text(encoding="utf-8"))
