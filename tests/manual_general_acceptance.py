@@ -116,7 +116,20 @@ def verify_board(root, task, bom, expected, pcb, revise=False):
         assert "J1.99" in failed["error"], failed
         chat = app.send(chat["id"], "重新检查当前版本。")
         assert chat["status"] == "idle" and chat["current_version"] == second["id"]
-        evidence.update(revised=second, rejected=failed["result"]["run"], check=chat["turns"][-1]["result"])
+        check = chat["turns"][-1]["result"]
+        assert check["connectivity"] == "passed"
+
+        from generate import NetlistMismatch
+        task = root / "mismatched-check" / "task.json"
+        write_json(task, {"action": "check", "context": {"current": {**second, "schematic": first["schematic"]}}})
+        try:
+            execute(task)
+        except NetlistMismatch as exc:
+            assert all(value in str(exc) for value in ("J1.1", "J1.3", "R1", "22k", "10k")), exc
+            mismatch = str(exc)
+        else:
+            raise AssertionError("Rechecking a stale schematic should fail")
+        evidence.update(revised=second, rejected=failed["result"]["run"], check=check, stale_schematic_rejected=mismatch)
     if pcb:
         evidence["pcb"] = build(Path(store.current(chat)["schematic"]), None, root / "pcb")
         assert evidence["pcb"]["ok"], evidence

@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import agent
+import launch_gui
 import workbench_worker
 from blocks import expand_circuit_blocks
 from chat_store import ROOT, write_json
@@ -27,6 +28,26 @@ from symbol_search import _terms_for, search
 
 
 class FailureRegressions(unittest.TestCase):
+    def test_launcher_does_not_reuse_a_workbench_with_stale_code(self):
+        for version in (None, "older-version"):
+            with self.subTest(version=version), \
+                    patch("launch_gui.json.load", return_value={
+                        "application": "kicad-agent-workbench", "source_version": version,
+                    }), patch("launch_gui.build_opener"), patch("launch_gui.webbrowser.open") as browser, \
+                    patch("launch_gui.subprocess.call") as start, patch.object(sys, "stderr"):
+                self.assertEqual(launch_gui.main(), 1)
+                browser.assert_not_called()
+                start.assert_not_called()
+
+    def test_launcher_reuses_current_workbench(self):
+        with patch("launch_gui.json.load", return_value={
+            "application": "kicad-agent-workbench", "source_version": launch_gui.source_version(),
+        }), patch("launch_gui.build_opener"), patch("launch_gui.webbrowser.open") as browser, \
+                patch("launch_gui.subprocess.call") as start:
+            self.assertEqual(launch_gui.main(), 0)
+            browser.assert_called_once_with("http://127.0.0.1:8080")
+            start.assert_not_called()
+
     def test_usb_connection_response_must_contain_the_whole_board(self):
         with self.assertRaisesRegex(ValueError, "顶层必须是一个对象"):
             parse_connections('[{"description":"USB", "nets":{"J1.1":"+5V"}}]')
@@ -45,11 +66,13 @@ class FailureRegressions(unittest.TestCase):
                 "design": str(sample / "design.json"), "schematic": str(sample / "design.kicad_sch")}}})
             with patch.object(workbench_worker, "write_json", side_effect=PermissionError("locked")), \
                     patch.object(sys, "stderr"), patch.object(agent, "parse_design") as parse, \
+                    patch("generate.verify_schematic_connectivity") as connectivity, \
                     patch("erc.run_erc", return_value=[]) as erc, \
                     patch.object(workbench_worker, "violations", return_value=(0, 0)):
                 result = workbench_worker.execute(task)
             self.assertTrue(result["ok"])
             parse.assert_called_once()
+            connectivity.assert_called_once()
             erc.assert_called_once()
 
     def test_windows_atomic_replace_retries_transient_access_denied(self):

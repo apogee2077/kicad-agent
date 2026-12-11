@@ -1,0 +1,8 @@
+{
+  "findings": [
+    {"id": "REQ-1", "status": "met", "evidence": "J1.1 位于 +5V，J1.2 位于 GND。"},
+    {"id": "REQ-2", "status": "met", "evidence": "R1 为 330R，R1.1 位于 +5V，R1.2 与 D1.2 同在 LED_A。"},
+    {"id": "REQ-3", "status": "met", "evidence": "Device:LED 的 D1.1 是阴极，位于 GND。"}
+  ],
+  "blocking_issues": []
+}

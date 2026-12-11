@@ -1,0 +1,7 @@
+{
+  "bom": [
+    {"ref": "J1", "lib": "Connector_Generic", "symbol": "Conn_01x02", "value": "5V IN", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical"},
+    {"ref": "R1", "lib": "Device", "symbol": "R", "value": "220R", "footprint": "Resistor_SMD:R_0805_2012Metric"},
+    {"ref": "D1", "lib": "Device", "symbol": "LED", "value": "Red LED", "footprint": "LED_SMD:LED_0805_2012Metric"}
+  ]
+}

@@ -156,6 +156,19 @@
     "focus": "你给的那类需求。器件最多、最容易在「掉电隔离」和「DTR 复位」上翻车；失败时重点看 run.json 的失败项是哪一层。"
   },
   {
+    "id": "T09B",
+    "tier": "硬核",
+    "title": "T09 的检索绕过版（需求里写死 KiCad 符号全名）",
+    "requirement": "设计一块 Arduino 最小系统板：独立 5V/GND 双针电源输入供电（Value 标为 5V IN），并带板载 USB 下载电路——Micro-B 数据插座 + CH340C + TXU0304PW 电平转换隔离（KiCad 符号 Logic_LevelTranslator:TXU0304PW）。ATmega328P-P、16MHz 晶振与两只 22pF 负载电容、10kΩ 复位上拉与复位按键、VCC/AVCC 去耦、AREF 电容、AVR-ISP-6 接口、四针 UART 接口。USB 的 VBUS 只给 CH340C 和 TXU0304 的 A 侧供电，不能与系统 5V 合并。",
+    "profile": "atmega328p_external_5v_usb_download",
+    "revise": "把复位上拉电阻从 10kΩ 改成 4.7kΩ，其他内容不变。",
+    "expect": [
+      "与 T09 相同，但 BOM 里必须出现 Logic_LevelTranslator:TXU0304PW",
+      "其余判定同 T09"
+    ],
+    "focus": "用来区分两种失败：T09 失败但 T09B 能进到接线阶段，说明是检索层把符号埋了；两个都失败在同一处，才是接线/契约问题。"
+  },
+  {
     "id": "T10",
     "tier": "硬核",
     "title": "ESP32-C3 模组最小系统（USB-C + 3.3V）",

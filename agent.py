@@ -22,21 +22,24 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import erc as erc_check
+import design_team
 from assertions import check_assertions
 from blocks import expand_circuit_blocks
 from coverage import complete_pins
 from correction_context import CorrectionContext
-from device_rules import PROFILES, check_regulator_selection
-from generate import main as generate_main
-from pipeline import (build_bom_request, build_connection_request,
+from device_rules import PROFILES, check_component_selection, normalize_srd_bom_item
+from generate import NetlistExecutionError, NetlistMismatch, generate_schematic
+from pipeline import (ConnectionTopologyError, apply_revision, build_bom_request, build_connection_request,
                       build_revise_request, load_model_json, parse_bom,
-                      parse_connections)
+                      parse_connections, revision_payload)
 from providers import make_provider
 from run_log import RunLog
 from schema import BomStage, ConnectionStage, Design, merge_stages
@@ -48,6 +51,12 @@ from validate_design import check_design, format_feedback
 # 概念性错误（例如把去耦电容单独建网）靠重试本身收敛不了，
 # 真正起作用的是 v3 加的六道关卡 + 有具体修法的报错措辞。
 MAX_RETRIES = 4
+STEP_LABELS = {
+    "bom": "生成 BOM", "bom-replan": "复核器件清单", "connections": "生成连接并校验",
+    "revise": "修改设计并校验", "team-analysis": "需求分析 Agent",
+    "team-review-1": "审查 Agent · 首次审查", "team-repair": "设计 Agent · 修订",
+    "team-review-2": "审查 Agent · 复审",
+}
 
 
 class GenerationFailure(RuntimeError):
@@ -56,22 +65,23 @@ class GenerationFailure(RuntimeError):
         self.details = {"step": step, "attempts": attempts, "issues": history,
                         "category": "model_output_rejected"}
         last = history[-1]["issues"][0] if history else "未知错误"
-        label = {"bom": "元件清单生成", "connections": "引脚连接生成", "revise": "设计修改"}.get(step, step)
+        label = STEP_LABELS.get(step, step)
         super().__init__(f"{label}经过 {attempts} 次尝试仍未通过校验。最后一次原因：{last}")
 
 
 # ---------------------------------------------------------------- 反馈闭环
 
 def call_with_retry(provider, step: str, system: str, user: str, parser, *, run: RunLog | None = None,
-                    progress=None):
+                    progress=None, max_retries: int = MAX_RETRIES, replan_bom=None):
     """调一次模型，解析失败就把错误回灌重试。"""
-    last_error: Exception | None = None
     original_user = user
     context = CorrectionContext()
-    for attempt in range(MAX_RETRIES + 1):
+    history = []
+    topology_failures = []
+    total = max_retries + 1
+    for attempt in range(total):
         if progress:
-            label = {"bom": "生成 BOM", "connections": "生成连接并校验", "revise": "修改设计并校验"}.get(step, step)
-            progress(f"{label} · 第 {attempt + 1}/{MAX_RETRIES + 1} 次尝试")
+            progress(f"{STEP_LABELS.get(step, step)} · 第 {attempt + 1}/{total} 次尝试")
         started = time.monotonic()
         if run:
             run.start_attempt(step, attempt + 1, system, user)
@@ -90,15 +100,30 @@ def call_with_retry(provider, step: str, system: str, user: str, parser, *, run:
                 run.check("erc", "execution_failed", error=str(exc))
                 run.end_attempt("tool_failed", time.monotonic() - started, str(exc))
             raise
+        except NetlistExecutionError as exc:
+            if run:
+                run.check("connectivity", "execution_failed", error=str(exc))
+                run.end_attempt("tool_failed", time.monotonic() - started, str(exc))
+            raise
         except ValueError as exc:
-            last_error = exc
             context.add_validation_attempt([str(exc)])
+            history.append({"attempt": attempt + 1, "issues": [str(exc)]})
             if run:
                 run.end_attempt("rejected", time.monotonic() - started, str(exc))
-                run.write_json(run.path / f"{step}-history.json", context.validation_issues_history)
-            message = (f"  [第 {attempt + 1}/{MAX_RETRIES + 1} 次尝试] {step} 输出不合规："
+                run.write_json(run.path / f"{step}-history.json", history)
+            message = (f"  [第 {attempt + 1}/{total} 次尝试] {step} 输出不合规："
                        f"{type(exc).__name__}: {str(exc)[:300]}")
             print(run.redact(message) if run else message, file=sys.stderr)
+            if isinstance(exc, ConnectionTopologyError):
+                topology_failures.append(str(exc))
+            if replan_bom is not None and attempt >= 2 and len(topology_failures) >= 2 and attempt + 1 < total:
+                revised = replan_bom(tuple(topology_failures))
+                replan_bom = None
+                if revised is not None:
+                    system, original_user, parser = revised
+                    user = original_user
+                    context = CorrectionContext()
+                    continue
             previous_output = f"上一次输出：\n{raw}\n\n"
             if step == "connections":
                 try:
@@ -108,6 +133,8 @@ def call_with_retry(provider, step: str, system: str, user: str, parser, *, run:
                 else:
                     previous_output = ("上一次接线候选（按网络列出，包含待修的接线）：\n"
                                        + candidate.model_dump_json(exclude_defaults=True) + "\n\n")
+            if step in {"revise", "team-repair"}:
+                previous_output = '请从原始候选生成补丁，使用 {"components":{...},"pin_nets":{...}} 格式。\n\n'
             if context.repeated_failure():
                 previous_output = "同一错误连续出现。请从原始约束重新生成，不要沿用此前的输出结构。\n\n"
             user = (
@@ -124,7 +151,7 @@ def call_with_retry(provider, step: str, system: str, user: str, parser, *, run:
             if run:
                 run.end_attempt("accepted", time.monotonic() - started)
             return result
-    raise GenerationFailure(step, MAX_RETRIES + 1, context.validation_issues_history)
+    raise GenerationFailure(step, total, history)
 
 
 def parse_bom_checked(text: str) -> BomStage:
@@ -139,7 +166,10 @@ def parse_bom_checked(text: str) -> BomStage:
     模型下一轮就能改对——这才是可收敛的反馈。
     """
     bom = parse_bom(text)
-    bad: list[str] = check_regulator_selection([item.model_dump() for item in bom.bom])
+    for item in bom.bom:
+        # Match the symbol to the selected stock relay before any nets use its pin numbers.
+        normalize_srd_bom_item(item)
+    bad: list[str] = check_component_selection([item.model_dump() for item in bom.bom])
     for item in bom.bom:
         try:
             load_symbol(item.lib, item.symbol)
@@ -212,24 +242,36 @@ def make_connection_parser(bom: BomStage, *, use_erc: bool = True, verbose: bool
             if broken:
                 message += "断言未满足：\n" + format_feedback(broken) + "\n\n"
             message += "请把上面所有问题一次性改完再输出（接线错了改接线，断言写错了改断言）。"
+            if errors:
+                raise ConnectionTopologyError(message)
             raise ValueError(message)
 
         if use_erc:
-            violations = erc_check.erc_for_design(
-                data, report_path=report_dir / "erc.json" if report_dir else None)
-            if run:
-                run.check("erc", "violations" if violations else "candidate_passed", errors=violations)
-            if violations:
-                raise ValueError(
-                    "KiCad ERC 报出电气违规，请修正后重新输出：\n"
-                    + format_feedback(violations)
-                )
+            check_candidate_schematic(data, run)
 
         if verbose:
             print(f"  [覆盖率] {coverage.summary()}")
         return bom_expanded, conn_expanded
 
     return parse_and_check
+
+
+def check_candidate_schematic(data: dict, run: RunLog | None) -> None:
+    report_dir = (run.attempt_path or run.path) if run else None
+    try:
+        violations = erc_check.erc_for_design(data, report_path=report_dir / "erc.json" if report_dir else None,
+                                              verify_connectivity=True)
+    except NetlistMismatch as exc:
+        if run:
+            run.check("erc", "candidate_passed", errors=[])
+            run.check("connectivity", "candidate_mismatch", error=str(exc))
+        raise ConnectionTopologyError(str(exc)) from exc
+    if run:
+        run.check("erc", "violations" if violations else "candidate_passed", errors=violations)
+        if not violations:
+            run.check("connectivity", "candidate_passed")
+    if violations:
+        raise ConnectionTopologyError("KiCad ERC 报出电气违规，请修正后重新输出：\n" + format_feedback(violations))
 
 
 def parse_design(text: str, *, use_erc: bool = True, run: RunLog | None = None, required_profile: str | None = None) -> Design:
@@ -257,54 +299,49 @@ def parse_design(text: str, *, use_erc: bool = True, run: RunLog | None = None, 
         )
 
     if use_erc:
-        violations = erc_check.erc_for_design(
-            data, report_path=run.attempt_path / "erc.json" if run else None)
-        if run:
-            run.check("erc", "violations" if violations else "candidate_passed", errors=violations)
-        if violations:
-            raise ValueError(
-                "KiCad ERC 报出电气违规，请修正后重新输出：\n" + format_feedback(violations)
-            )
+        check_candidate_schematic(data, run)
     return design
 
 
 # ---------------------------------------------------------------- 各步骤
 
 def _finish(design: Design, save_path: Path, sch_path: Path | None, *, run: RunLog, use_erc: bool) -> int:
-    """保存设计 JSON -> 校验 -> 生成原理图 -> 网表比对。"""
-    save_path.parent.mkdir(parents=True, exist_ok=True)
-    save_path.write_text(
-        json.dumps(design.model_dump(exclude_none=True), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    print(f"\n设计已保存: {save_path}")
-    run.artifact(save_path, "design.json")
+    """在运行目录验证产物，通过后才写入调用者指定的输出路径。"""
+    data = design.model_dump(exclude_none=True)
+    staged_design = run.path / "design.json"
+    staged_schematic = run.path / "design.kicad_sch"
+    run.write_json(staged_design, data)
 
     print("\n===== 04 结构校验 =====")
     from validate_design import validate as validate_design
-    rc = validate_design(str(save_path))
+    rc = validate_design(str(staged_design))
     if rc != 0:
         run.check("structure", "failed")
         print("结构校验未通过，停止。", file=sys.stderr)
         return rc
     run.check("structure", "passed")
 
-    sch_path = sch_path or save_path.with_suffix(".kicad_sch")
     print("\n===== 04 生成原理图 + 网表比对 =====")
-    rc = generate_main(["generate", str(save_path), str(sch_path)])
-    run.check("connectivity", "passed" if rc == 0 else "failed")
-    for path in (sch_path, sch_path.with_suffix(".net")):
-        if path.is_file():
-            run.artifact(path, "design" + path.suffix)
-    if rc != 0:
-        return rc
+    try:
+        generate_schematic(data, staged_schematic)
+    except (NetlistMismatch, NetlistExecutionError) as exc:
+        run.check("connectivity", "failed" if isinstance(exc, NetlistMismatch) else "execution_failed", error=str(exc))
+        raise
+    run.check("connectivity", "passed")
     if use_erc:
-        violations = erc_check.run_erc(sch_path, report_path=run.path / "design-erc.json")
+        violations = erc_check.run_erc(staged_schematic, report_path=run.path / "design-erc.json")
         run.check("erc", "violations" if violations else "passed", errors=violations)
         if violations:
             print(format_feedback(violations), file=sys.stderr)
             return 1
         print("ERC: PASS（0 error，warning 详见运行目录的 design-erc.json）")
+    sch_path = sch_path or save_path.with_suffix(".kicad_sch")
+    for source, target in ((staged_design, save_path), (staged_schematic, sch_path),
+                           (staged_schematic.with_suffix(".net"), sch_path.with_suffix(".net"))):
+        if source.resolve() != target.resolve():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+    print(f"\n设计已保存: {save_path}")
     return 0
 
 
@@ -324,6 +361,11 @@ def _start_run(args, provider, request: str) -> tuple[RunLog, bool]:
 
 def cmd_design(args: argparse.Namespace) -> int:
     reference = getattr(args, "reference_board", None)
+    team = getattr(args, "team", False)
+    if team and reference is not None:
+        raise ValueError("多 Agent 模式仅用于通用模型生成；固定参考板应使用现有验收流程。")
+    if team and getattr(args, "no_erc", False):
+        raise ValueError("多 Agent 协作要求运行 KiCad ERC。")
     if reference is not None:
         from reference_board import ReferenceBoard, make_board
 
@@ -338,18 +380,35 @@ def cmd_design(args: argparse.Namespace) -> int:
         return _finish(merge_stages(bom, conn), save, Path(args.sch) if args.sch else None,
                        run=run, use_erc=use_erc)
 
-    provider = make_provider(args.provider)
     requirement = " ".join(args.requirement)
+    if team and args.provider == "fixture":
+        fixture_root = Path(__file__).parent / "fixtures/team"
+        if requirement.strip() != (fixture_root / "requirement.txt").read_text(encoding="utf-8").strip():
+            raise ValueError("多 Agent 离线演示只接受 fixtures/team/requirement.txt 内的样例需求。")
+        provider = make_provider("fixture", root=fixture_root)
+    else:
+        provider = make_provider("openai" if team else args.provider)
     run, use_erc = _start_run(args, provider, requirement)
     if getattr(args, "context", None):
         run.write_json(run.path / "conversation-context.json", args.context)
     print(f"提供方: {provider.name}")
     print(f"需求  : {requirement}\n")
 
-    print("===== 02 自然语言 -> BOM =====")
-    sys_p, usr_p = build_bom_request(requirement)
     progress = getattr(args, "progress", None)
-    bom = call_with_retry(provider, "bom", sys_p, usr_p, parse_bom_checked, run=run, progress=progress)
+    ask = partial(call_with_retry, provider, run=run, progress=progress)
+    brief = ""
+    if team:
+        run.data["design_team"] = True
+        run.flush()
+        team_ask = partial(ask, max_retries=1)
+        analysis = design_team.analyze(requirement, team_ask, run)
+        if analysis.questions:
+            raise ValueError("需求仍需澄清：\n" + "\n".join(f"- {question}" for question in analysis.questions))
+        brief = design_team.design_brief(analysis)
+
+    print("===== 02 自然语言 -> BOM =====")
+    sys_p, usr_p = build_bom_request(requirement + brief)
+    bom = ask("bom", sys_p, usr_p, parse_bom_checked)
     if getattr(args, "profile", None):
         bom.meta["validation_profile"] = args.profile
         run.data["validation_profile"] = args.profile
@@ -364,11 +423,39 @@ def cmd_design(args: argparse.Namespace) -> int:
             print(f"  - {line}")
 
     print("\n===== 03 BOM + 真实引脚表 -> 连接关系 =====")
-    sys_c, usr_c = build_connection_request(requirement, bom)
+    sys_c, usr_c = build_connection_request(requirement + brief, bom)
     print(f"（提示词长度 {len(usr_c)} 字符，含 {len(bom.bom)} 个器件的真实引脚表）")
-    bom_final, conn = call_with_retry(
-        provider, "connections", sys_c, usr_c,
-        make_connection_parser(bom, use_erc=use_erc, verbose=True, run=run), run=run, progress=progress,
+
+    def replan_bom(failures):
+        run.check("bom_replan", "triggered", connection_failures=failures)
+        repair_prompt = (usr_p + "\n\n## 接线阶段的复核反馈\n"
+                         + "根据原始需求和下方电气问题复核现有 BOM。"
+                         "检查是否缺少配套器件、器件数量是否足够，或是否选错了器件。"
+                         "只改有证据支持的问题，保留其余器件的位号和参数。"
+                         "如果问题在接线且清单足够，返回完整原清单。\n"
+                         + bom.model_dump_json() + "\n\n"
+                         + "\n\n".join(dict.fromkeys(failures)))
+        try:
+            updated = ask("bom-replan", sys_p, repair_prompt, parse_bom_checked, max_retries=0)
+        except GenerationFailure as exc:
+            run.check("bom_replan", "rejected", error=str(exc))
+            return None
+        if getattr(args, "profile", None):
+            updated.meta["validation_profile"] = args.profile
+        run.write_json(run.path / "bom-replan.json", updated.model_dump())
+        run.check("bom_replan", "completed", changed=updated.bom != bom.bom)
+        if updated == bom:
+            return None
+        system, user = build_connection_request(requirement + brief, updated)
+        user += ("\n\n## 重新接线前须解决的问题\n"
+                 + "\n\n".join(dict.fromkeys(failures))
+                 + "\n上面问题引用旧清单。以当前器件和引脚表为准，避免再次出现相同的电气问题。")
+        return system, user, make_connection_parser(updated, use_erc=use_erc, verbose=True, run=run)
+
+    bom_final, conn = ask(
+        "connections", sys_c, usr_c,
+        make_connection_parser(bom, use_erc=use_erc, verbose=True, run=run),
+        replan_bom=replan_bom,
     )
     print(f"得到 {len(conn.nets)} 个网络、{len(conn.no_connect)} 个悬空引脚、"
           f"{len(conn.erc_power_flags)} 个电源标志网络")
@@ -377,12 +464,41 @@ def cmd_design(args: argparse.Namespace) -> int:
         print(f"使用了 {len(conn.circuit_blocks)} 个电路积木：{kinds}")
 
     design = merge_stages(bom_final, conn)
+    if team:
+        rounds = 1
+        blockers = design_team.review_candidate(requirement, analysis, design, team_ask, run, rounds, use_erc=use_erc)
+        design_team.save_report(analysis, run, rounds)
+        if blockers:
+            data = design.model_dump()
+            system, user = design_team.repair_request(requirement, design, blockers)
+
+            def parse_team_repair(raw):
+                edits = revision_payload(data, raw)
+                unmatched = edits.pop("unmatched", data["unmatched"])
+                repaired = apply_revision(data, json.dumps(edits, ensure_ascii=False))
+                candidate = Design.model_validate({**repaired.model_dump(), "unmatched": unmatched})
+                baseline = Design.model_validate(data).model_dump()
+                normalized_candidate = candidate.model_dump()
+                baseline["no_connect"] = sorted(baseline["no_connect"])
+                if normalized_candidate == baseline:
+                    raise ValueError("修订补丁没有改变设计。请针对审查问题提交实际器件或引脚修改，无法修复时说明原因。")
+                design_team.check_header_repair(design, candidate)
+                return parse_design(candidate.model_dump_json(), use_erc=use_erc, run=run,
+                                    required_profile=data["meta"].get("validation_profile"))
+
+            design = team_ask("team-repair", system, user, parse_team_repair)
+            rounds = 2
+            blockers = design_team.review_candidate(requirement, analysis, design, team_ask, run, rounds,
+                                                    use_erc=use_erc)
+            design_team.save_report(analysis, run, rounds)
+        if blockers:
+            raise ValueError("复审仍有未解决问题：\n" + "\n".join(f"- {blocker}" for blocker in blockers))
+
     save = Path(args.save) if args.save else run.path / "design.json"
     return _finish(design, save, Path(args.sch) if args.sch else None, run=run, use_erc=use_erc)
 
 
 def cmd_revise(args: argparse.Namespace) -> int:
-    from pipeline import apply_revision
     current_path = Path(args.design)
     current = current_path.read_text(encoding="utf-8")
     current_data = load_model_json(current)
@@ -459,6 +575,7 @@ def main(argv: list[str] | None = None) -> int:
     p_design.add_argument("--save", help="设计 JSON 输出路径")
     p_design.add_argument("--sch", help="原理图输出路径")
     p_design.add_argument("--profile", choices=PROFILES, help="显式启用参考电路功能契约（会保存在设计中）")
+    p_design.add_argument("--team", action="store_true", help="启用需求分析、设计和审查 Agent 协作")
     p_design.add_argument("--no-erc", action="store_true",
                           help="跳过 KiCad ERC（调试用，正常应保持开启）")
     p_design.set_defaults(func=cmd_design)

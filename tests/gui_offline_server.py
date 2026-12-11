@@ -6,11 +6,14 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gui
 from chat_store import ROOT, ChatStore
 from conversation import ConversationAgent
+from providers import FixtureProvider
+from workbench_worker import execute
 
 
 class OfflineProvider:
@@ -20,8 +23,10 @@ class OfflineProvider:
         payload = json.loads(user)
         message = payload["user_message"]
         action = {"创建离线测试设计": "design", "修改离线测试设计": "revise", "检查离线测试设计": "check",
-                  "模拟生成失败": "design"}.get(message, "reply")
-        return json.dumps({"action": action, "reply": "离线浏览器测试回复；本次不调用真实模型。",
+                  "模拟生成失败": "design", "协作生成离线测试": "design"}.get(message, "reply")
+        reply = ("请补充电路的供电电压和负载电流？" if message == "你好"
+                 else "离线浏览器测试回复；本次不调用真实模型。")
+        return json.dumps({"action": action, "reply": reply,
                            "instruction": message if action in {"design", "revise"} else ""}, ensure_ascii=False)
 
 
@@ -30,6 +35,16 @@ class OfflineTools:
 
     def execute(self, action, instruction, context, directory, stage):
         from kicad_env import kicad_cli
+        if instruction == "协作生成离线测试":
+            from chat_store import write_json
+
+            assert context["design_team"] is True
+            fixture_root = ROOT / "fixtures/team"
+            requirement = (fixture_root / "requirement.txt").read_text(encoding="utf-8").strip()
+            task = directory / "task.json"
+            write_json(task, {"action": action, "instruction": requirement, "context": context})
+            with patch("agent.make_provider", return_value=FixtureProvider(fixture_root)):
+                return execute(task)
         if instruction == "模拟生成失败":
             (directory / "process.log").write_text("offline failure: invalid crystal wiring and JSON", encoding="utf-8")
             return {"ok": False, "error": "模型输出未通过校验", "failure": {

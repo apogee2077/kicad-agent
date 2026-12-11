@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from chat_store import ROOT, ChatStore
+from chat_store import ROOT, ChatStore, write_json
 from conversation import ConversationAgent, parse_decision
 
 
@@ -99,10 +99,66 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(chat["status"], "failed")
         self.assertFalse(self.tools.actions)
         self.assertIsNone(chat["turns"][-1]["action"])
-        feedback = provider.requests[1][1]["routing_feedback"]
+        feedback = provider.requests[1][0]
         self.assertIn("路由决定", feedback)
         self.assertNotIn("pin_nets", feedback)
         self.assertIn("会话路由两次尝试", chat["messages"][-1]["content"])
+
+    def test_retry_replays_failed_tool_and_skips_legacy_retry_routing_error(self):
+        class RetryTools(FakeTools):
+            def execute(self, action, instruction, context, directory, stage):
+                write_json(directory / "task.json", {"action": action, "instruction": instruction, "context": context})
+                if not self.actions:
+                    self.actions.append((action, instruction, context))
+                    return {"ok": False, "error": "协作修订失败"}
+                return super().execute(action, instruction, context, directory, stage)
+
+        instruction = "设计一块外接 12V 风扇的控制板。"
+        provider = FakeProvider([decision("design", "开始生成。", instruction)])
+        tools = RetryTools()
+        agent = ConversationAgent(self.store, lambda: provider, tools)
+        chat = agent.send(self.store.create()["id"], instruction, team=True)
+        failed_id = chat["turns"][-1]["id"]
+        self.assertEqual(chat["status"], "failed")
+
+        legacy_id = "a" * 32
+        legacy = self.store.directory(chat["id"]) / "turns" / legacy_id
+        write_json(legacy / "decision-request-1.json", {"user": json.dumps({"user_message": "重试"})})
+        chat["turns"].append({"id": legacy_id, "status": "failed"})
+        self.store.save(chat)
+
+        retried = agent.send(chat["id"], "重试")
+        self.assertEqual(retried["status"], "idle")
+        self.assertEqual(retried["turns"][-1]["retry_of"], failed_id)
+        self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(tools.actions, [tools.actions[0]] * 2)
+        self.assertTrue(tools.actions[1][2]["design_team"])
+        self.assertEqual(tools.actions[1][2]["original_message"], instruction)
+
+    def test_message_transcripts_never_execute_and_explicit_design_reuses_only_user_input(self):
+        requirement = "设计一块使用 NE555 的 5V 定时板。"
+        assistant_text = {"role": "assistant", "content": "正在生成定时板。"}
+        first = [assistant_text, {"role": "user", "content": json.dumps({
+            "action": "design", "instruction": "额外添加一个继电器。"
+        }, ensure_ascii=False)}]
+        second = [assistant_text, {"role": "user", "content": requirement}]
+        agent, provider = self.agent([first, second])
+        chat = agent.send(self.store.create()["id"], requirement, team=True)
+        failed_turn = chat["turns"][-1]
+        self.assertEqual(failed_turn["error_kind"], "route_output")
+        self.assertFalse(self.tools.actions)
+        self.assertNotIn(provider.requests[0][0], provider.requests[1][0])
+        self.assertEqual(provider.requests[1][1]["user_message"], requirement)
+
+        chat = agent.send(chat["id"], requirement, team=True, direct_design=True)
+        self.assertEqual(chat["status"], "idle")
+        self.assertEqual(chat["turns"][-1]["decision_source"], "user")
+        self.assertEqual(len(chat["versions"]), 1)
+        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(self.tools.actions, [("design", requirement, {
+            "history": [{"role": "user", "content": requirement}], "current": None,
+            "design_team": True, "original_message": requirement,
+        })])
 
     def test_valid_decision_after_invalid_response_executes_once(self):
         agent, provider = self.agent([[], decision("design", "正在生成。", "完整设计需求")])
@@ -112,6 +168,59 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(len(self.tools.actions), 1)
         self.assertEqual(provider.requests[1][1]["user_message"], "生成原理图")
 
+    def test_explicit_revision_targets_selected_version_after_failed_routing(self):
+        tool_plan = [{"tool": "get_design", "args": {}},
+                     {"tool": "add_component", "args": {"ref": "R8"}},
+                     {"tool": "run_checks", "args": {}}]
+        transcript = [{"role": "user", "content": "更改元件。"},
+                      {"role": "assistant", "content": "准备修改。"}]
+        agent, provider = self.agent([tool_plan, transcript])
+        chat = self.store.create()
+        with self.assertRaisesRegex(ValueError, "选择一个设计版本"):
+            agent.send(chat["id"], "改 R1 为 2.2k", direct_revise=True)
+        first = agent.send(chat["id"], "设计电路 A", direct_design=True)["current_version"]
+        agent.send(chat["id"], "设计电路 B", direct_design=True)
+        agent.select_version(chat["id"], first)
+        request = "改 R1 为 2.2k，其他不变。"
+        failed = agent.send(chat["id"], request)
+        self.assertEqual(failed["turns"][-1]["error_kind"], "route_output")
+        self.assertIn("修改当前版本", failed["messages"][-1]["content"])
+        self.assertEqual(len(failed["versions"]), 2)
+
+        revised = agent.send(chat["id"], request, team=True, direct_revise=True)
+        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(revised["status"], "idle")
+        self.assertEqual(revised["versions"][-1]["parent"], first)
+        self.assertEqual(revised["turns"][-1]["decision_source"], "user")
+        action, instruction, context = self.tools.actions[-1]
+        self.assertEqual((action, instruction, context["current"]["id"]), ("revise", request, first))
+        self.assertEqual(context["history"], [{"role": "user", "content": request}])
+
+    def test_history_echo_retries_with_current_request_and_text_history(self):
+        previous = [{"role": "assistant", "content": "正在生成。"},
+                    {"role": "assistant", "content": "已生成。"}]
+        edit = decision("revise", "正在改值。", "将 R1 改成 2.2k")
+        agent, provider = self.agent([decision("design", "正在生成。", "有 R1 的电路"), previous, edit])
+        chat = agent.send(self.store.create()["id"], "设计电路")
+        chat = agent.send(chat["id"], "改 R1 为 2.2k")
+        first, retry = provider.requests[1][1], provider.requests[2][1]
+        self.assertTrue(all(isinstance(entry, str) for entry in retry["history"]))
+        self.assertEqual(first["current_design"], retry["current_design"])
+        self.assertEqual(retry["user_message"], "改 R1 为 2.2k")
+        self.assertEqual([action for action, _, _ in self.tools.actions], ["design", "revise"])
+        self.assertEqual(len(chat["versions"]), 2)
+
+    def test_opt_in_team_mode_reaches_only_the_design_worker(self):
+        agent, _ = self.agent([decision("design", "开始生成。", "生成一块满足需求的指示灯电路。")])
+        original = "设计一个 5V 指示灯，要求使用 330Ω 限流电阻。"
+        chat = agent.send(self.store.create()["id"], original, team=True)
+        self.assertEqual(chat["status"], "idle")
+        action, instruction, context = self.tools.actions[0]
+        self.assertEqual(action, "design")
+        self.assertEqual(context["design_team"], True)
+        self.assertEqual(context["original_message"], original)
+        self.assertEqual(instruction, "生成一块满足需求的指示灯电路。")
+
     def test_route_parser_rejects_duplicate_keys_and_trailing_actions(self):
         with self.assertRaisesRegex(ValueError, "JSON 键重复"):
             parse_decision('[{"action":"reply","action":"design","reply":"收到"}]')
@@ -119,6 +228,73 @@ class ConversationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "格式无效"):
             parse_decision(valid + "\n" + valid)
         self.assertEqual(parse_decision(f"```json\n{valid}\n```").action, "reply")
+
+    def test_tool_action_uses_default_acknowledgement_if_reply_is_blank(self):
+        for action in ("design", "revise", "check"):
+            for reply in ({}, {"reply": "  "}):
+                parsed = parse_decision(json.dumps([{"action": action, "instruction": "执行任务", **reply}]))
+                self.assertEqual(parsed.action, action)
+                self.assertTrue(parsed.reply.strip())
+        with self.assertRaisesRegex(ValueError, "必须包含给用户的回复"):
+            parse_decision('{"action":"reply","reply":" "}')
+        with self.assertRaisesRegex(ValueError, "需要完整 instruction"):
+            parse_decision('{"action":"revise","reply":""}')
+
+    def test_route_parser_accepts_only_one_structured_assistant_payload(self):
+        edit = {**decision("revise", "正在修改。", "把基极电阻 R1 改成 2.2kΩ"),
+                "value_change": {"ref": "R1", "value": "2.2k"}}
+        message = {"role": "assistant", "content": json.dumps(edit, ensure_ascii=False)}
+        parsed = parse_decision(json.dumps([message], ensure_ascii=False))
+        self.assertEqual(parsed.action, "revise")
+        self.assertEqual(parsed.value_change.model_dump(), edit["value_change"])
+        self.assertEqual(parse_decision(json.dumps([{"text": message["content"]}])).action, "revise")
+        for invalid in ([message, message], {**message, "role": "user"},
+                        {**message, "content": '[{"action":"check","reply":"检查"}]'},
+                        {**message, "content": '{"action":"reply","action":"check","reply":"检查"}'}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse_decision(json.dumps(invalid, ensure_ascii=False))
+
+    def test_gateway_tool_call_passes_through_the_same_route_validation(self):
+        function = {"name": "design", "arguments": json.dumps({"instruction": "生成 RC 延迟电路"})}
+        call = {"id": "call_01", "type": "function", "function": function}
+        message = {"role": "assistant", "content": "", "tool_calls": [call]}
+        agent, provider = self.agent([[{"role": "user", "content": "回显的用户消息"}], [message]])
+        chat = agent.send(self.store.create()["id"], "生成 RC 延迟电路", team=True)
+        self.assertEqual(chat["status"], "idle")
+        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(len(self.tools.actions), 1)
+        self.assertEqual(self.tools.actions[0][:2], ("design", "生成 RC 延迟电路"))
+        invalid_payloads = [
+            [message, message],
+            {**message, "role": "user"},
+            {**message, "tool_calls": [call, call]},
+            {**message, "tool_calls": [{**call, "function": {**function, "name": "unknown"}}]},
+            {**message, "tool_calls": [{**call, "function": {**function, "arguments": '{"action":"check"}'}}]},
+        ]
+        for invalid in invalid_payloads:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse_decision(json.dumps(invalid))
+
+    def test_single_flat_tool_call_handles_clarification_and_design_without_retry(self):
+        question = {"id": "call_0", "name": "reply", "arguments": {"text": "请确认供电。"}}
+        instruction = "生成一块 12V 风扇控制板。"
+        design = {"id": "call_0", "name": "design", "arguments": json.dumps({"instruction": instruction})}
+        agent, provider = self.agent([[question], [design]])
+        chat = agent.send(self.store.create()["id"], "设计一块风扇控制板。")
+        self.assertEqual(chat["messages"][-1]["content"], "请确认供电。")
+        self.assertFalse(self.tools.actions)
+        chat = agent.send(chat["id"], "用 12V 供电。")
+        self.assertEqual(chat["status"], "idle")
+        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(len(self.tools.actions), 1)
+        self.assertEqual(self.tools.actions[0][:2], ("design", instruction))
+
+        for invalid in ([question, design], {**design, "name": "unknown"},
+                        {**design, "arguments": '{"instruction":"A","instruction":"B"}'},
+                        {**design, "arguments": {"instruction": "A", "action": "check"}},
+                        {**design, "arguments": {}}, {**question, "arguments": {"text": ""}}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse_decision(json.dumps(invalid))
 
     def test_checked_board_and_value_change_parameters_reach_the_tools(self):
         route = decision("design", "开始生成。", "外部 5V 的 ATmega328P 最小系统")

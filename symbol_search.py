@@ -93,6 +93,9 @@ CONCEPT_HINTS: dict[str, tuple[str, ...]] = {
 USB_SERIAL_HINTS = ("usb-ttl", "usb串口", "usb转串口", "usb 转串口", "usb下载", "usb 下载", "usb-serial", "usb serial")
 USB_DATA_CONNECTOR_TERMS = ("usb_b", "usb_b_micro", "usb_c_receptacle_usb2.0_16p")
 
+_IDENTIFIER = r"[a-z0-9_]+(?:[.-][a-z0-9_]+)*"
+_SYMBOL_TERM_RE = re.compile(rf"{_IDENTIFIER}(?::{_IDENTIFIER})?")
+
 #: 无论需求是什么都先给模型看的基础件（种子，不是白名单）
 SEED_PAIRS: tuple[tuple[str, str], ...] = tuple((lib, sym) for lib, sym, _ in CATALOG)
 
@@ -236,37 +239,45 @@ def search(
 ) -> list[tuple[str, str, str, int]]:
     """按英文检索词打分，返回 [(库名, 符号名, 描述, 引脚数)]。
 
-    `per_library` 限制单个库最多占几条，避免一个 ATmega 库把候选位全占满。
+    精确符号名优先于模糊匹配。`per_library` 限制同库的模糊候选。
     """
     if not terms:
         return []
     index = index if index is not None else build_index()
     lowered = [t.lower() for t in terms if t]
-    scored: list[tuple[int, int, str, str, str, int]] = []
+    exact_terms = set(lowered)
+    model_terms = {term for term in lowered if re.fullmatch(r"[a-z0-9]{4,}", term)
+                   and any(char.isdigit() for char in term)}
+    scored: list[tuple[int, int, int, str, str, str, int]] = []
     for lib, symbols in index.items():
         lib_lower = lib.lower()
         for name, desc, pins in symbols:
             name_lower = name.lower()
             desc_lower = (desc or "").lower()
+            exact = 0
+            if f"{lib_lower}:{name_lower}" in exact_terms:
+                exact = 2
+            elif name_lower in exact_terms:
+                exact = 1
             score = 0
             for term in lowered:
-                if name_lower == term:
-                    score += 100
+                if term in model_terms and name_lower.startswith(term):
+                    score += 60
                 elif term in name_lower:
                     score += 20
                 if term in desc_lower:
                     score += 6
                 if term in lib_lower:
                     score += 3
-            if score:
-                scored.append((score, pins or 9999, lib, name, desc or "", pins))
+            if exact or score:
+                scored.append((exact, score, pins or 9999, lib, name, desc or "", pins))
 
     # 同分时优先引脚少的（更常见、更小规模的器件），再按库名/符号名稳定排序
-    scored.sort(key=lambda item: (-item[0], item[1], item[2], item[3]))
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2], item[3], item[4]))
     picked: list[tuple[str, str, str, int]] = []
     used: dict[str, int] = {}
-    for _score, _pins_key, lib, name, desc, pins in scored:
-        if used.get(lib, 0) >= per_library:
+    for exact, _score, _pins_key, lib, name, desc, pins in scored:
+        if not exact and used.get(lib, 0) >= per_library:
             continue
         used[lib] = used.get(lib, 0) + 1
         picked.append((lib, name, desc, pins))
@@ -284,7 +295,8 @@ def _terms_for(requirement: str) -> list[str]:
             terms.extend(english)
     if any(hint in lowered for hint in USB_SERIAL_HINTS):
         terms.extend(USB_DATA_CONNECTOR_TERMS)
-    # 需求里直接出现的英文单词也拿去检索
+    # 完整型号参与精确匹配，拆开的词继续用于模糊检索。
+    terms.extend(term for term in _SYMBOL_TERM_RE.findall(lowered) if len(term) >= 3)
     terms.extend(re.findall(r"[a-z][a-z0-9_]{2,}", lowered))
     seen: set[str] = set()
     ordered: list[str] = []

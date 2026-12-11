@@ -8,20 +8,21 @@
 
 而引脚名和电气类型本来就写在 KiCad 符号库里，只是之前被丢掉了
 （见 `symbol_lib.symbol_pin_details`）。拿回这份事实之后，
-有三条规则可以覆盖**所有**器件，不需要知道这块板子是做什么的：
+可以按以下规则检查每个器件的引脚：
 
     R1  同一符号的同名接地脚，必须全部落在同一个网络
     R2  接地脚必须接在地网上（不能接电源网，也不该标 no_connect）
     R3  电源脚不能接在地网上
+    R4  符号中电气类型为 no_connect 的脚不能进入网络
 
-这三条规则的价值在于：它们与「有几个器件、什么芯片、什么需求」完全无关，
+这些规则与「有几个器件、什么芯片、什么需求」无关，
 所以不会像「电路积木」那样每来一个新需求就得多写一个。
 R1 单独就能挡住「4 个 GND 脚里 3 个接 3V3、1 个悬空」这类错误。
 
 边界（重要）
 -----------
-这三条规则只覆盖**电气自洽性**，不覆盖**功能意图**。
-例如「LED 的限流电阻接到了 GND 而不是 LED 阳极」，三条规则都不会报——
+这些规则只覆盖**电气自洽性**，不覆盖**功能意图**。
+例如「LED 的限流电阻接到了 GND 而不是 LED 阳极」，这些规则都不会报——
 那份电路电气上是合法的，只是功能错。那类问题得靠积木、参考设计或仿真。
 
 为什么用「引脚名」而不是 `electricalType` 判断
@@ -119,7 +120,7 @@ def check_pin_semantics(
     pin_info: dict[str, dict[str, PinInfo]],
     placement: dict[tuple[str, str], Optional[str]],
 ) -> list[str]:
-    """按三条与电路无关的规则检查引脚归属。
+    """按实际符号的引脚属性检查网络归属。
 
     参数
     ----
@@ -137,13 +138,27 @@ def check_pin_semantics(
     """
     errors: list[str] = []
 
-    for rule in (_rule_same_ground_net, _rule_ground_pin_placement, _rule_power_pin_on_ground):
+    for rule in (_rule_same_ground_net, _rule_ground_pin_placement, _rule_power_pin_on_ground,
+                 _rule_unconnectable_pins):
         found = rule(pin_info, placement)
         errors.extend(found[:MAX_REPORTS_PER_RULE])
         if len(found) > MAX_REPORTS_PER_RULE:
             errors.append(
                 f"…… 同类问题还有 {len(found) - MAX_REPORTS_PER_RULE} 处，请整体检查。"
             )
+    return errors
+
+
+def _rule_unconnectable_pins(
+    pin_info: dict[str, dict[str, PinInfo]],
+    placement: dict[tuple[str, str], Optional[str]],
+) -> list[str]:
+    errors = []
+    for (ref, number), net in placement.items():
+        pin = pin_info.get(ref, {}).get(number)
+        if net is not None and pin is not None and pin.type == "no_connect":
+            errors.append(f"网络 {net}: {ref}.{number}（{pin.name}）是符号禁止连接的引脚，必须独立标记 no_connect。"
+                          "其余未用脚也应分别标记，不能把它们合成公共悬空网络。")
     return errors
 
 

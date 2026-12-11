@@ -5,7 +5,7 @@ import json
 import math
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import pcbnew as pcb
@@ -47,13 +47,40 @@ def netlist_entries(netlist):
                 if not value_of(item, "ref").startswith("#")
                 and not any(value_of(prop, "name") == "exclude_from_board"
                             for prop in children(item, "property"))]
-    return included, children(networks, "net")
+    return included, children(networks, "net"), children(child(tree, "libparts") or [], "libpart")
+
+
+def overlapping_pad_aliases(footprint_tree, declared_pins, connected_pins):
+    """Find extra pad numbers printed on exactly the same land as a schematic pin."""
+    groups = defaultdict(list)
+    pads = children(footprint_tree, "pad")
+    occurrences = Counter(pad[1] for pad in pads)
+    for pad in pads:
+        number, kind = pad[1:3]
+        layers = child(pad, "layers") or []
+        if not number or kind != "smd" or set(layers[1:]) != {"F.Cu", "F.Mask", "F.Paste"}:
+            continue
+        # Require identical position, shape, layers, and local pad settings.
+        geometry = tuple(sorted(repr(item) for item in pad[2:]
+                                if not isinstance(item, list) or item[0] not in {"uuid", "tstamp"}))
+        groups[geometry].append(number)
+
+    aliases = {}
+    for numbers in groups.values():
+        numbers = set(numbers)
+        declared = numbers & declared_pins
+        if len(declared) == 1:
+            target = next(iter(declared))
+            if target in connected_pins:
+                # Repeated numbers may also label separate lands.
+                aliases.update((number, target) for number in numbers - declared if occurrences[number] == 1)
+    return aliases
 
 
 def auto_layout(netlist, library_root, spacing):
     """Place connected parts near one another using their real footprint bounds."""
     board = pcb.BOARD()
-    entries, networks = netlist_entries(netlist)
+    entries, networks, _ = netlist_entries(netlist)
     sizes = {}
     for item in entries:
         ref = value_of(item, "ref")
@@ -126,17 +153,42 @@ def place(netlist, layout, library_root):
     outline.SetWidth(pcb.FromMM(0.05))
     board.Add(outline)
     interior = pcb.BOX2I(point(left, top), point(right - left, bottom - top))
-    included, networks = netlist_entries(netlist)
+    included, networks, libparts = netlist_entries(netlist)
     placements = layout["placements"]
     refs = {value_of(item, "ref") for item in included}
     if not refs or refs != set(placements):
         raise ValueError(f"Placement mismatch. Missing: {sorted(refs - set(placements))}; "
                          f"not in schematic: {sorted(set(placements) - refs)}")
+    declared_pins = {
+        (value_of(symbol, "lib"), value_of(symbol, "part")): {
+            value_of(pin, "num") for pin in children(child(symbol, "pins") or [], "pin")
+        }
+        for symbol in libparts
+    }
+    connected_pins = defaultdict(set)
+    for network in networks:
+        for node in children(network, "node"):
+            connected_pins[value_of(node, "ref")].add(value_of(node, "pin"))
+
     parts = {}
     for item in included:
         ref = value_of(item, "ref")
-        part = footprint(board, library_root, value_of(item, "footprint") or "",
+        identifier = value_of(item, "footprint") or ""
+        part = footprint(board, library_root, identifier,
                          ref, value_of(item, "value") or "", placements[ref])
+        libsource = child(item, "libsource") or []
+        pins = declared_pins.get((value_of(libsource, "lib"), value_of(libsource, "part")), set())
+        pads = list(part.Pads())
+        known_pins = pins | connected_pins[ref]
+        if pins and any(pad.GetNumber() and pad.GetNumber() not in known_pins for pad in pads):
+            library, name = identifier.split(":")
+            footprint_tree = parse_file(str(library_root / f"{library}.pretty" / f"{name}.kicad_mod"))
+            aliases = overlapping_pad_aliases(footprint_tree, known_pins, connected_pins[ref])
+            for pad in pads:
+                number = pad.GetNumber()
+                if number in aliases:
+                    pad.SetNumber(aliases[number])
+                    print(f"{ref}: shared pad {number} uses schematic pin {aliases[number]}")
         sheet_path = value_of(child(item, "sheetpath") or [], "tstamps") or "/"
         symbol_id = (value_of(item, "tstamps") or "").split()
         if not symbol_id:

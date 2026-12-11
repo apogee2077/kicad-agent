@@ -1,0 +1,9 @@
+{
+  "requirements": [
+    {"id": "REQ-1", "requirement": "J1.1 接 +5V，J1.2 接 GND", "acceptance": "检查两个引脚所属网络"},
+    {"id": "REQ-2", "requirement": "R1 为 330Ω，串联在 +5V 与 D1 阳极之间", "acceptance": "检查 R1 值，检查电阻两端与供电、阳极的连通性"},
+    {"id": "REQ-3", "requirement": "D1 阴极接 GND", "acceptance": "按 KiCad 符号引脚定义核对 D1 阴极的网络"}
+  ],
+  "assumptions": [],
+  "questions": []
+}

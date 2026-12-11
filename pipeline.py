@@ -19,13 +19,17 @@ import re
 from pathlib import Path
 
 from blocks import block_catalog_text
-from device_rules import port_functions
+from device_rules import port_functions, symbol_pin_functions
 from net_repair import normalize_raw_connections
 from schema import BomItem, BomStage, ConnectionStage, Design, Net
-from symbol_lib import load_symbol, symbol_pins
+from symbol_lib import load_symbol, symbol_pin_details, symbol_pins
 from symbol_search import candidates_markdown
 
 PROMPT_DIR = Path(__file__).parent / "prompts"
+
+
+class ConnectionTopologyError(ValueError):
+    """A parseable connection candidate cannot pass electrical validation."""
 
 
 # ---------------------------------------------------------------- 提示词
@@ -66,21 +70,26 @@ def pin_tables(bom: BomStage) -> str:
     blocks: list[str] = []
     for item in bom.bom:
         try:
-            pins = symbol_pins(load_symbol(item.lib, item.symbol))
+            details = symbol_pin_details(load_symbol(item.lib, item.symbol))
         except Exception as exc:  # noqa: BLE001 - 白名单外的符号要显式报出来
             blocks.append(
                 f"### {item.ref}  ({item.lib}:{item.symbol})\n"
                 f"**错误：无法从符号库加载该符号（{exc}）**"
             )
             continue
+        pins = {number: pin.name for number, pin in details.items()}
         rows = "，".join(
-            f"`{num}`={name}" if name else f"`{num}`"
-            for num, name in sorted(pins.items(), key=lambda kv: _pin_sort_key(kv[0]))
+            f"`{number}`={pin.name or '~'} ({pin.type})" if pin.type else f"`{number}`={pin.name or '~'}"
+            for number, pin in sorted(details.items(), key=lambda entry: _pin_sort_key(entry[0]))
         )
         functions = port_functions(item.lib, item.symbol, pins)
         if functions:
             rows += "\n数据手册补充的复用功能（按端口名匹配当前封装）：" + "，".join(
                 f"`{number}`={pins[number]}/{function}" for number, function in functions.items())
+        symbol_functions = symbol_pin_functions(item.lib, item.symbol, pins)
+        if symbol_functions:
+            rows += "\nKiCad 符号图形标示的引脚功能：" + "，".join(
+                f"`{number}`={function}" for number, function in symbol_functions.items())
         blocks.append(f"### {item.ref}  （{item.lib}:{item.symbol}，{len(pins)} 脚）\n{rows}")
     return "\n\n".join(blocks)
 
@@ -121,7 +130,9 @@ def build_revise_request(design_json: str, instruction: str, context: dict | Non
     if context:
         user += ("\n\n# 会话上下文（历史仅作参考，以当前设计和本轮明确修改为准）\n"
                  + json.dumps(context, ensure_ascii=False))
-    system = "你是资深硬件工程师。你只输出严格合法的 JSON，不输出任何多余文字。"
+    system = ('你是电路设计修订工具。只返回一个 JSON 对象。'
+              '修改用 {"components":{"位号":{"字段":"值"}},"pin_nets":{"位号.脚号":"网络"}} 表示。'
+              '禁止操作数组和完整设计。仅提交本轮必需的字段。')
     return system, user
 
 
@@ -158,6 +169,8 @@ def extract_json(text: str) -> str:
         elif ch == "}":
             depth -= 1
             if depth == 0:
+                if cleaned[i + 1:].lstrip().startswith(("{", "[")):
+                    raise ValueError("回复中包含多个 JSON 值，只能提交一个完整结果")
                 return cleaned[start:i + 1]
     raise ValueError("JSON 括号未闭合，回答可能被截断了")
 
@@ -173,6 +186,33 @@ def decode_unique_json(text: str):
         return obj
 
     return json.loads(text, object_pairs_hook=unique_pairs)
+
+
+def decode_model_reply(text: str):
+    """Decode one reply and unwrap recognized gateway envelopes as inert JSON."""
+    cleaned = re.sub(r"\A```(?:json)?\s*(.*?)\s*```\Z", r"\1",
+                     text.strip().removeprefix("\ufeff"), flags=re.IGNORECASE | re.DOTALL)
+    payload = decode_unique_json(cleaned)
+    envelope = payload[0] if isinstance(payload, list) and len(payload) == 1 else payload
+    if not isinstance(envelope, dict):
+        return payload
+
+    serialized = None
+    if envelope.keys() == {"role", "content"} and envelope["role"] == "assistant":
+        serialized = envelope["content"]
+    elif envelope.keys() == {"text"}:
+        serialized = envelope["text"]
+    elif (envelope.keys() == {"id", "function", "type"} and envelope["type"] == "function"
+          and isinstance(envelope["id"], str)):
+        function = envelope["function"]
+        if isinstance(function, dict) and function.keys() == {"name", "arguments"} and isinstance(function["name"], str):
+            serialized = function["arguments"]
+    if not isinstance(serialized, str):
+        return payload
+    inner = decode_unique_json(serialized)
+    if not isinstance(inner, dict):
+        raise ValueError("包装内必须包含一个完整的 JSON 对象")
+    return inner
 
 
 def load_model_json(text: str) -> dict:
@@ -194,7 +234,27 @@ def load_model_json(text: str) -> dict:
 
 
 def parse_bom(text: str) -> BomStage:
-    return BomStage.model_validate(load_model_json(text))
+    cleaned = _FENCE_RE.sub("", text).strip().removeprefix("\ufeff")
+    try:
+        payload = decode_model_reply(cleaned)
+    except json.JSONDecodeError:
+        payload = load_model_json(cleaned)
+    if isinstance(payload, list):
+        rows = payload
+        if len(rows) == 1 and isinstance(rows[0], dict) and "bom" in rows[0]:
+            payload = rows[0]
+        elif rows and all(isinstance(row, dict) and {"ref", "lib", "symbol", "value", "footprint"} <= row.keys()
+                          and row.keys() <= BomItem.model_fields.keys() for row in rows):
+            payload = {"bom": rows}
+        else:
+            raise ValueError('BOM 需要 {"bom":[...]}，或一组包含位号、符号库、符号、值和封装的器件。')
+    if not isinstance(payload, dict) or "bom" not in payload:
+        raise ValueError('BOM 缺少 bom 字段，请返回 {"bom":[...]}。')
+    bom_fields = BomStage.model_fields.keys()
+    # 有些网关回复同时给出选型和接线。BOM 阶段只采纳选型，后续仍按真实引脚重新生成接线。
+    if unknown := payload.keys() - bom_fields - ConnectionStage.model_fields.keys() - {"pin_nets"}:
+        raise ValueError(f"BOM 包含未定义字段：{', '.join(sorted(unknown))}。仅输出器件清单。")
+    return BomStage.model_validate({key: value for key, value in payload.items() if key in bom_fields})
 
 
 def parse_connections(text: str) -> ConnectionStage:
@@ -204,18 +264,18 @@ def parse_connections(text: str) -> ConnectionStage:
     （见 net_repair.py）。因为 `Net` 校验器看到 nodes 里有网络名会直接抛格式错误，
     必须在 pydantic 之前把这些机械性歧义消化掉。
     """
-    cleaned = _FENCE_RE.sub("", text).strip()
-    if cleaned.startswith("["):
-        wrapped = decode_unique_json(cleaned)
-        if (not isinstance(wrapped, list) or len(wrapped) != 1
-                or not isinstance(wrapped[0], dict)
-                or not (wrapped[0].keys() & {"pin_nets", "nets"})
-                or isinstance(wrapped[0].get("nets"), dict)):
-            raise ValueError('JSON 顶层必须是一个对象，不能是 BOM 或功能块数组。请用 {"pin_nets":{"J1.1":"+5V","R1.1":"+5V"}}。')
-        payload = wrapped[0]
-    else:
-        payload = load_model_json(text)
-    if "pin_nets" not in payload and "nets" not in payload:
+    cleaned = _FENCE_RE.sub("", text).strip().removeprefix("\ufeff")
+    try:
+        payload = decode_model_reply(cleaned)
+    except json.JSONDecodeError:
+        payload = load_model_json(cleaned)
+    if isinstance(payload, list):
+        if len(payload) != 1 or not isinstance(payload[0], dict):
+            raise ValueError('接线阶段需要一个完整接线对象。请用 {"pin_nets":{"J1.1":"+5V","R1.1":"+5V"}}。')
+        payload = payload[0]
+        if isinstance(payload.get("nets"), dict):
+            raise ValueError('JSON 顶层必须是一个对象。数组里的 nets 不能是映射，请用 {"pin_nets":{"J1.1":"+5V","R1.1":"+5V"}}。')
+    if not isinstance(payload, dict) or not (payload.keys() & {"pin_nets", "nets"}):
         raise ValueError('缺少顶层 pin_nets。请用一个对象给出所有器件的引脚到网络映射，不要输出功能块说明。')
     unknown = payload.keys() - ConnectionStage.model_fields.keys() - {"pin_nets"}
     if unknown:
@@ -235,12 +295,208 @@ def parse_connections(text: str) -> ConnectionStage:
             groups.setdefault(name, []).append(node)
         payload["nets"] = [{"name": name, "nodes": nodes} for name, nodes in groups.items()]
     payload = normalize_raw_connections(payload)
+    nets = payload.get("nets")
+    isolated = [f"{net.get('name', '')}（{net['nodes'][0]}）" for net in (nets if isinstance(nets, list) else [])
+                if isinstance(net, dict) and isinstance(net.get("nodes"), list) and len(net["nodes"]) == 1]
+    if isolated:
+        raise ConnectionTopologyError(
+            "只有一个引脚的网络：" + "、".join(isolated)
+            + "。核对这些引脚应连接的器件或端子。只有明确不用的引脚才可列为 no_connect。"
+        )
+    assertions = payload.get("assertions")
+    for assertion in assertions if isinstance(assertions, list) else []:
+        if (isinstance(assertion, dict) and assertion.get("kind") == "not_in_net"
+                and "pin" not in assertion and isinstance(assertion.get("pins"), list)
+                and len(assertion["pins"]) == 1 and isinstance(assertion["pins"][0], str)):
+            assertion["pin"] = assertion.pop("pins")[0]
     return ConnectionStage.model_validate(payload)
+
+
+def _normalize_revision_operations(original: dict, rows: list[dict]) -> dict:
+    """Translate supported model operations into the same patch as the documented format."""
+    parts = {part["ref"]: part for part in original["bom"]}
+    blocks = original.get("blocks", {})
+    patch: dict[str, dict] = {}
+
+    def assign(section, key, value, target=None):
+        fields = patch.setdefault(section, {})
+        if target is not None:
+            fields = fields.setdefault(target, {})
+        if key in fields:
+            raise ValueError(f"重复修改 {section}/{key}")
+        fields[key] = value
+
+    def add_component(ref, fields):
+        if not isinstance(ref, str) or ref in parts:
+            raise ValueError("新增器件必须使用当前 BOM 中未占用的位号")
+        assign("components", ref, fields)
+
+    def append_block(name, ref):
+        changed = patch.get("blocks", {}).get(name, blocks.get(name, []))
+        if not isinstance(changed, list) or not isinstance(ref, str) or ref in changed:
+            raise ValueError("功能分组追加需要一个未重复的器件位号")
+        patch.setdefault("blocks", {})[name] = [*changed, ref]
+
+    for row in rows:
+        op = row.get("op")
+        if op == "set" and row.keys() == {"op", "ref", "field", "value"}:
+            ref, field = row["ref"], row["field"]
+            if ref not in parts:
+                raise ValueError("只能修改当前 BOM 中已有器件")
+            if field not in BomItem.model_fields.keys() - {"ref"}:
+                raise ValueError(f"{ref}: 不支持修改器件字段 {field!r}")
+            assign("components", field, row["value"], target=ref)
+            continue
+        if op == "add_component" and "ref" in row:
+            fields = {key: value for key, value in row.items() if key not in {"op", "ref", "block", "lib_id"}}
+            if "lib_id" in row:
+                lib_id = row["lib_id"]
+                if (not isinstance(lib_id, str) or lib_id.count(":") != 1
+                        or fields.keys() & {"lib", "symbol"}):
+                    raise ValueError("lib_id 必须是唯一的 库名:符号名")
+                fields["lib"], fields["symbol"] = lib_id.split(":")
+            add_component(row["ref"], fields)
+            if "block" in row:
+                if not isinstance(row["block"], str) or not row["block"].strip():
+                    raise ValueError("block 必须是非空的功能分组名")
+                append_block(row["block"], row["ref"])
+            continue
+        if op in ("connect", "connect_pin", "set_pin_net"):
+            pin = row.get("pin")
+            if not isinstance(pin, str) or row.keys() not in ({"op", "pin", "net"}, {"op", "ref", "pin", "net"}):
+                raise ValueError("引脚接线操作需要 pin 和 net，可将器件位号单独放在 ref")
+            if "ref" in row:
+                if not isinstance(row["ref"], str) or "." in pin:
+                    raise ValueError("同时提供 ref 时，pin 只能填写脚号")
+                pin = f"{row['ref']}.{pin}"
+            assign("pin_nets", pin, row["net"])
+            continue
+        path = row.get("path")
+        if row.keys() == {"op", "path", "value"} and isinstance(path, str) and op in ("add", "replace"):
+            value = row["value"]
+            if match := re.fullmatch(r"/bom/(0|[1-9][0-9]*)/(value|footprint)", path):
+                if op != "replace" or int(match[1]) >= len(parts):
+                    raise ValueError("只能替换 BOM 中现有器件的 value 或 footprint")
+                ref = original["bom"][int(match[1])]["ref"]
+                assign("components", match[2], value, target=ref)
+                continue
+            if match := re.fullmatch(r"/components/([^/~]+)", path):
+                if op != "add":
+                    raise ValueError("现有器件的修改请使用 components 对象")
+                add_component(match[1], value)
+                continue
+            if match := re.fullmatch(r"/pin_nets/([^/~]+)", path):
+                assign("pin_nets", match[1], value)
+                continue
+            if match := re.fullmatch(r"/blocks/([^/~]+)(/-)?", path):
+                if match[2] and op == "add":
+                    append_block(match[1], value)
+                    continue
+                if not match[2]:
+                    assign("blocks", match[1], value)
+                    continue
+        raise ValueError("无法识别修改操作。请返回含 components 或 pin_nets 的 JSON 对象")
+    return patch
+
+
+def revision_payload(original: dict, response: str) -> dict:
+    cleaned = _FENCE_RE.sub("", response).strip().removeprefix("\ufeff")
+    try:
+        payload = decode_model_reply(cleaned)
+    except json.JSONDecodeError:
+        return load_model_json(cleaned)
+    if isinstance(payload, dict):
+        return payload
+    rows = payload if isinstance(payload, list) else []
+    if not rows or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("修改需要一个包含 components 或 pin_nets 的 JSON 对象")
+    if len(rows) == 1 and "ref" not in rows[0] and "op" not in rows[0]:
+        return rows[0]
+
+    snapshot_fields = {"ref", "value", "footprint", "rotation", "pins"}
+    has_library_id = all("lib_id" in row for row in rows)
+    has_library_fields = all({"lib", "symbol"} <= row.keys() for row in rows)
+    if (all(snapshot_fields <= row.keys() for row in rows)
+            and (has_library_id or has_library_fields)):
+        parts = {part["ref"]: part for part in original["bom"]}
+        components = {}
+        pin_nets = {}
+        seen = set()
+        for row in rows:
+            ref = row["ref"]
+            if not isinstance(ref, str) or ref in seen:
+                raise ValueError("完整器件清单必须包含有效且互不重复的位号")
+            seen.add(ref)
+            if has_library_id:
+                if row.keys() - (snapshot_fields | {"lib_id"}):
+                    raise ValueError(f"{ref}: 完整器件清单包含未知字段")
+                lib_id = row["lib_id"]
+                if not isinstance(lib_id, str) or lib_id.count(":") != 1:
+                    raise ValueError(f"{ref}: lib_id 必须是 库名:符号名")
+                lib, symbol = lib_id.split(":")
+            else:
+                if row.keys() - (snapshot_fields | {"lib", "symbol"}):
+                    raise ValueError(f"{ref}: 完整器件清单包含未知字段")
+                lib, symbol = row["lib"], row["symbol"]
+            fields = {"lib": lib, "symbol": symbol, "value": row["value"],
+                      "footprint": row["footprint"], "rotation": row["rotation"]}
+            previous = parts.get(ref)
+            changes = fields if previous is None else {
+                key: value for key, value in fields.items() if value != previous.get(key)
+            }
+            if changes:
+                components[ref] = changes
+            if not isinstance(row["pins"], dict) or not row["pins"]:
+                raise ValueError(f"{ref}: 完整器件清单必须包含引脚连接")
+            for pin, connection in row["pins"].items():
+                if not isinstance(pin, str):
+                    raise ValueError(f"{ref}: 引脚编号必须是文本")
+                if isinstance(connection, dict) and connection.keys() == {"net"}:
+                    net = connection["net"]
+                elif connection == {"no_connect": True}:
+                    net = None
+                else:
+                    raise ValueError(f"{ref}.{pin}: 引脚必须指定网络或标记 no_connect")
+                pin_nets[f"{ref}.{pin}"] = net
+        return {"components": components, "pin_nets": pin_nets}
+
+    if all("ref" in row and "value" in row and row.keys() <= BomItem.model_fields.keys() | {"pins"}
+           for row in rows):
+        components: dict[str, dict] = {}
+        pin_nets = {}
+        parts = {part["ref"]: part for part in original["bom"]}
+        for row in rows:
+            ref = row["ref"]
+            if not isinstance(ref, str) or ref in components:
+                raise ValueError("器件修改列表必须使用有效且互不重复的位号")
+            fields = {key: value for key, value in row.items() if key not in {"ref", "pins"}}
+            pins = row.get("pins", {})
+            if not isinstance(pins, dict):
+                raise ValueError(f"{ref}: pins 必须按脚号列出明确的网络或 null")
+            if ref in parts:
+                if any(value != parts[ref].get(field) for field, value in fields.items() if field != "value"):
+                    raise ValueError("用 components 对象声明器件值以外的字段修改")
+                fields = {"value": row["value"]}
+            elif not pins:
+                raise ValueError(f"新增器件 {ref} 缺少接线。请用 components 声明器件，并用 pin_nets "
+                                 "填写每个引脚及需要改接的原器件引脚")
+            components[ref] = fields
+            for pin, connection in pins.items():
+                net = connection
+                if isinstance(connection, dict) and connection.keys() == {"net"}:
+                    net = connection["net"]
+                if net is not None and (not isinstance(net, str) or not net.strip()):
+                    raise ValueError(f"{ref}.{pin}: 请指定非空网络名或 null")
+                pin_nets[f"{ref}.{pin}"] = net
+        return {"components": components, **({"pin_nets": pin_nets} if pin_nets else {})}
+    if all("op" in row for row in rows):
+        return _normalize_revision_operations(original, rows)
+    raise ValueError("修改需要一个包含 components 或 pin_nets 的 JSON 对象")
 
 
 def apply_revision(original: dict, response: str) -> Design:
     """Apply explicitly named edits to a fresh copy of the current design."""
-    edit = load_model_json(response)
+    edit = revision_payload(original, response)
     allowed = {"remove", "components", "pin_nets", "params", "assertions", "blocks"}
     if not edit or edit.keys() - allowed:
         raise ValueError("仅接受修改字段 remove、components、pin_nets、params、assertions、blocks")

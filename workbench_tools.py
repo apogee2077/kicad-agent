@@ -15,7 +15,7 @@ class PipelineTools:
     capabilities = {
         "design": "自然语言生成 BOM、引脚连接、原理图，并运行结构、功能断言、网表比对、ERC",
         "revise": "结合当前设计和会话上下文修改，重新生成并执行相同检查",
-        "check": "重新检查当前版本的结构、功能断言和原理图 ERC；不执行 PCB DRC 或仿真",
+        "check": "重新检查当前版本的结构、功能断言、网表连通性和原理图 ERC",
     }
 
     def __init__(self):

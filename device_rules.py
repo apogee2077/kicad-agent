@@ -18,6 +18,27 @@ USB_5V_PROFILE = "atmega328p_usb_5v_ch340c"
 EXTERNAL_USB_PROFILE = "atmega328p_external_5v_usb_download"
 PROFILES = ("atmega328p_minimal", EXTERNAL_5V_PROFILE, USB_5V_PROFILE, EXTERNAL_USB_PROFILE)
 CH340_USB_UART = {("Interface_USB", "CH340G"), ("Interface_USB", "CH340C")}
+# Relay.kicad_sym 的 SANYOU_SRD_Form_C 图形有线圈与静态触点位置，五个引脚名为空。
+SRD_FORM_C_PINS = {"1": "COM", "2": "COIL", "3": "NO", "4": "NC", "5": "COIL"}
+SPDT_PINS = {"11": "COM", "12": "NC", "14": "NO", "A1": "COIL", "A2": "COIL"}
+SRD_FORM_C_FOOTPRINT = "Relay_THT:Relay_SPDT_SANYOU_SRD_Series_Form_C"
+SRD_FORM_C_SYMBOL = "SANYOU_SRD_Form_C"
+
+
+def normalize_srd_bom_item(item) -> None:
+    if (item.lib == "Relay" and item.value.strip().upper() == "SRD-05VDC-SL-C"
+            and item.symbol in {"Relay_SPDT", SRD_FORM_C_SYMBOL}
+            and item.footprint in {"", SRD_FORM_C_FOOTPRINT, "Relay_THT:Relay_SPDT_Songle_SRD"}):
+        item.symbol = SRD_FORM_C_SYMBOL
+        item.footprint = SRD_FORM_C_FOOTPRINT
+
+
+def symbol_pin_functions(lib: str, symbol: str, pins: dict[str, str]) -> dict[str, str]:
+    if (lib, symbol) == ("Relay", SRD_FORM_C_SYMBOL) and pins.keys() == SRD_FORM_C_PINS.keys():
+        return SRD_FORM_C_PINS
+    if (lib, symbol) == ("Relay", "Relay_SPDT") and pins.keys() == SPDT_PINS.keys():
+        return SPDT_PINS
+    return {}
 
 
 def port_functions(lib: str, symbol: str, pins: dict[str, str]) -> dict[str, str]:
@@ -35,7 +56,7 @@ def check_device_topology(data: dict, pin_table: dict[str, dict[str, str]]) -> l
     bom = data.get("bom", [])
     mapping = {node: net["name"] for net in data.get("nets", []) for node in net["nodes"]}
     errors = []
-    errors.extend(check_regulator_selection(bom))
+    errors.extend(check_component_selection(bom))
     for item in bom:
         if item.get("lib") != "Regulator_Linear":
             continue
@@ -121,6 +142,17 @@ def check_ch340_connections(bom: list[dict], mapping: dict[str, str],
                 if net and net == mapping.get(uart.get(signal)):
                     errors.append(f"UART 方向错误: {pins[signal]} ({signal}) 与 {uart[signal]} ({signal}) 直接同网，"
                                   f"请将 {ref} 的 {signal} 接到 {mcu_ref} 的 {target}")
+    return errors
+
+
+def check_component_selection(bom: list[dict]) -> list[str]:
+    errors = check_regulator_selection(bom)
+    for item in bom:
+        if (item.get("lib") == "Relay" and item.get("symbol") == "Relay_SPDT"
+                and (item.get("footprint") == SRD_FORM_C_FOOTPRINT
+                     or item.get("value", "").strip().upper() == "SRD-05VDC-SL-C")):
+            errors.append(f"{item['ref']} 的 SANYOU SRD 封装焊盘为 1–5，请使用脚号匹配的 "
+                          "Relay:SANYOU_SRD_Form_C 符号并按该符号的引脚功能接线")
     return errors
 
 

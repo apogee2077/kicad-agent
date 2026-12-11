@@ -1,6 +1,10 @@
 # 修改已有 KiCad 电路
 
 根据用户要求返回一个 JSON 对象，仅写必要改动。每次提交相对于下面的原设计，不依赖前一次失败的修改。
+最外层必须是 JSON 对象，字段名直接使用 components、pin_nets 等。新增器件与其引脚归属放在同一个对象内。
+只改值示例：{"components":{"R1":{"value":"4.7k"}}}。
+新增并接线示例：{"components":{"R9":{"lib":"Device","symbol":"R","value":"1k","footprint":"Resistor_SMD:R_0603_1608Metric"}},"pin_nets":{"R9.1":"SIGNAL","R9.2":"GND"}}。
+示例中的位号、网络和器件仅用于展示数据结构。根据下面的实际设计与本轮要求填写，不输出操作数组、完整设计或示例内容。
 
 ## 原设计
 

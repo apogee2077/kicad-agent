@@ -79,6 +79,38 @@ def test_per_library_cap() -> None:
     check("ATmega 库最多 2 条", len(hits) == 2, str([h[1] for h in hits]))
 
 
+def test_requested_model_prefix_beats_generic_candidates() -> None:
+    index = {
+        "Connector": [("USB_B_Micro", "USB connector", 5)],
+        "Logic_LevelTranslator": [("TXU0304PW", "Level translator", 14)],
+    }
+    hits = search(["txu0304", "usb", "connector"], index=index, limit=1)
+    check("明确型号优先进入有限候选", hits[0][1] == "TXU0304PW", str(hits))
+
+
+def test_exact_names_with_punctuation() -> None:
+    cases = [
+        ("接口使用 AVR-ISP-6。", "Connector", "AVR-ISP-6"),
+        ("稳压使用 AMS1117-5.0。", "Regulator_Linear", "AMS1117-5.0"),
+        ("数据接口用 Connector:USB_C_Receptacle_USB2.0_16P。",
+         "Connector", "USB_C_Receptacle_USB2.0_16P"),
+        ("使用 Device:R。", "Device", "R"),
+    ]
+    for requirement, library, symbol in cases:
+        terms = _terms_for(requirement)
+        entry = (symbol, "", 16)
+        index = {library: [(symbol + "_other", "", 2), entry]}
+        if ":" in requirement:
+            index["Alternative"] = [(symbol, "", 2)]
+        hits = search(terms, index=index, limit=1)
+        check(f"精确找回 {library}:{symbol}", hits == [(library, *entry)], str(hits))
+
+    terms = _terms_for("接口用 Connector:A-01 和 Connector:B-02")
+    index = {"Connector": [("A-01", "", 2), ("B-02", "", 2), ("Other", "connector", 2)]}
+    hits = search(terms, index=index, per_library=1)
+    check("同库精确符号不因模糊候选配额而丢失", [hit[1] for hit in hits] == ["A-01", "B-02"], str(hits))
+
+
 def test_scan_file() -> None:
     print("扫描 .kicad_sym：")
     text = (
@@ -113,6 +145,8 @@ def main() -> int:
     test_terms_translation()
     test_scoring_and_pin_tiebreak()
     test_per_library_cap()
+    test_requested_model_prefix_beats_generic_candidates()
+    test_exact_names_with_punctuation()
     test_scan_file()
     print("\n全部通过。")
     return 0

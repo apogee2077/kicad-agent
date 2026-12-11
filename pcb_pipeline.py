@@ -10,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 from uuid import uuid4
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from kicad_env import kicad_cli, kicad_python
 
@@ -18,7 +19,13 @@ ARTIFACTS = {
     "pcb": ("design.kicad_pcb", "application/octet-stream"),
     "pcb-preview": ("preview.svg", "image/svg+xml"),
     "drc": ("drc.json", "application/json"),
+    "pcb-project": ("pcb-project.zip", "application/zip"),
 }
+PAD_DRILL_RULES = """(version 1)
+(rule "Generated board: plated pad minimum drill"
+    (condition "A.Type == 'Pad' && A.Pad_Type == 'Through-hole'")
+    (constraint hole_size (min 0.20mm)))
+"""
 
 
 def resolve_router(explicit: Path | None = None) -> Path:
@@ -74,6 +81,22 @@ def check_report(report: dict) -> dict:
             "unconnected": len(unconnected), "schematic_parity": len(parity)}
 
 
+def latest_drc_failure(output: Path) -> Path | None:
+    """Find a completed failed DRC run for this PCB version, including older runs."""
+    latest = None
+    for attempt in output.parent.glob(f".{output.name}-attempt-*"):
+        try:
+            status = attempt / "result.json"
+            report = attempt / ARTIFACTS["drc"][0]
+            completed = status.stat().st_mtime_ns
+            if ((latest is None or completed > latest[0]) and report.is_file()
+                    and json.loads(status.read_text(encoding="utf-8")).get("ok") is False):
+                latest = completed, report
+        except (OSError, ValueError, AttributeError):
+            continue
+    return latest[1] if latest else None
+
+
 def build(schematic: Path, layout_path: Path | None, output: Path, router: Path | None = None) -> dict:
     """Publish a complete PCB only after KiCad verifies its routing and schematic parity."""
     if schematic.suffix.lower() != ".kicad_sch" or not schematic.is_file():
@@ -97,6 +120,7 @@ def build(schematic: Path, layout_path: Path | None, output: Path, router: Path 
     shutil.copyfile(schematic, source)
     placed = work / "placed.kicad_pcb"
     board = work / ARTIFACTS["pcb"][0]
+    rules = board.with_suffix(".kicad_dru")
     session = work / "routed.ses"
     netlist = work / "design.net"
     report_file = work / ARTIFACTS["drc"][0]
@@ -115,6 +139,7 @@ def build(schematic: Path, layout_path: Path | None, output: Path, router: Path 
             raise ValueError(f"{label} 执行失败 ({completed.returncode})\n{detail[-1400:]}")
 
     try:
+        rules.write_text(PAD_DRILL_RULES, encoding="utf-8")
         invoke("netlist", cli, "sch", "export", "netlist", "--format", "kicadsexpr",
                "-o", netlist, source)
         worker = ROOT / "pcb_board.py"
@@ -163,6 +188,10 @@ def build(schematic: Path, layout_path: Path | None, output: Path, router: Path 
         svg = preview.read_text(encoding="utf-8")
         preview.write_text(svg.replace("<svg\n", '<svg style="background:#101b2b"\n', 1),
                            encoding="utf-8")
+        with ZipFile(work / ARTIFACTS["pcb-project"][0], "w", compression=ZIP_DEFLATED) as archive:
+            for path in (board, source, rules, report_file, board.with_suffix(".kicad_pro")):
+                if path.is_file():
+                    archive.write(path, arcname=path.name)
         work.rename(output)
         return summary
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

@@ -36,16 +36,21 @@ def execute(task_path: Path) -> dict:
             print(redact(f"无法更新工具进度：{exc}"), file=sys.stderr)
 
     if action == "check":
+        from generate import verify_schematic_connectivity
+
         current = task["context"]["current"]
         source = Path(current["design"])
         schematic = Path(current["schematic"])
-        agent.parse_design(source.read_text(encoding="utf-8"), use_erc=False)
+        design = agent.parse_design(source.read_text(encoding="utf-8"), use_erc=False)
+        stage("正在对比当前原理图的导出网表")
+        netlist = directory / "check.net"
+        verify_schematic_connectivity(design.model_dump(), schematic, netlist)
         stage("正在运行 KiCad ERC")
         report = directory / "erc.json"
         errors = erc.run_erc(schematic, report_path=report)
         n_errors, warnings = violations(report)
         return {"ok": not errors, "error": "\n".join(errors), "erc_errors": n_errors,
-                "erc_warnings": warnings, "report": str(report)}
+                "erc_warnings": warnings, "report": str(report), "connectivity": "passed"}
 
     current = task["context"].get("current")
     model_context = {"history": task["context"].get("history", []),
@@ -55,10 +60,21 @@ def execute(task_path: Path) -> dict:
                               save=str(directory / "design.json"), sch=str(directory / "design.kicad_sch"),
                               context=model_context, reference_board=task["context"].get("reference_board"),
                               value_change=task["context"].get("value_change"), progress=stage)
+    args.team = action == "design" and task["context"].get("design_team") is True
     rc, error, failure = 2, None, None
     try:
         if action == "design":
-            args.requirement = [task["instruction"]]
+            requirement = task["instruction"]
+            original = task["context"].get("original_message") if args.team else None
+            if original:
+                previous_user_messages = [item["content"] for item in model_context["history"][:-1]
+                                          if item["role"] == "user"]
+                if previous_user_messages:
+                    requirement = (f"用户本轮原文：{original}\n"
+                                   f"前序用户消息：\n" + "\n".join(previous_user_messages))
+                else:
+                    requirement = original
+            args.requirement = [requirement]
             if args.reference_board is not None:
                 stage("正在组装最小系统器件与连接并执行校验")
             rc = agent.cmd_design(args)
@@ -90,6 +106,11 @@ def execute(task_path: Path) -> dict:
     # 将完整 ERC 报告保存在会话目录，供 GUI 下载和查看。
     retained_report = directory / "erc.json"
     retained_report.write_bytes(report.read_bytes())
+    team_artifacts = {}
+    if args.team:
+        team_report = directory / "team-review.json"
+        team_report.write_bytes((run.path / "team-review.json").read_bytes())
+        team_artifacts["team_report"] = str(team_report)
     preview_warning = None
     previews = []
     try:
@@ -109,7 +130,7 @@ def execute(task_path: Path) -> dict:
             "previews": previews, "preview_warning": preview_warning,
             "components": len(data["bom"]), "nets": len(data["nets"]),
             "erc_errors": n_errors, "erc_warnings": warnings,
-            "unmatched": data.get("unmatched", []), "run": str(run.path.resolve())}
+            "unmatched": data.get("unmatched", []), "run": str(run.path.resolve()), **team_artifacts}
 
 
 if __name__ == "__main__":

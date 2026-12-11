@@ -177,7 +177,7 @@ def check_design(data: dict, *, strict: bool = True) -> tuple[list[str], list[st
         if (ref, pin) in pin_owner:
             errors.append(f"冲突: {node} 既标 no_connect 又接入网络 {pin_owner[(ref, pin)]}")
 
-    # ---- 引脚语义检查：三条与具体电路无关的规则（见 pin_rules.py）----
+    # ---- 引脚语义检查（见 pin_rules.py）----
     # 放在漏接检查之前，是因为「地脚接到了电源网」比「某个脚忘了接」严重得多，
     # 而回灌给模型的错误条数有上限（MAX_FEEDBACK_ERRORS），不能被后者挤掉。
     placement: dict[tuple[str, str], str | None] = dict(pin_owner)

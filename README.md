@@ -2,7 +2,7 @@
 
 > 自然语言 → BOM → 引脚级连接 → 真实 KiCad 原理图
 >
-> **截至 2026-12-09**：通用原理图生成、交互修改、PCB 布局布线及 DRC 已实现。最新正式工作台真实生成通过自动检查，仍需扩大在线验收覆盖。
+> **截至 2026-12-10**：通用原理图生成、多 Agent 需求分析/设计/审查、交互修改、PCB 实验管线及 DRC 已实现。真实在线多 Agent 生成和 PCB 结果有分项记录。
 
 ---
 
@@ -26,14 +26,14 @@
 
 ---
 
-## 1.1 现有材料（中期版本）
+## 1.1 课程交付材料
 
 | 序号 | 材料 | 位置与状态 |
 | --- | --- | --- |
-| 01 | 代码仓库（含 README） | 本仓库，继续迭代 |
-| 02 | 设计报告 | [`docs/设计报告.md`](docs/设计报告.md)，阶段性初稿 |
-| 03 | 演示视频脚本 | [`docs/演示视频脚本.md`](docs/演示视频脚本.md)，后期录制参考，当前无实际视频 |
-| 04 | 答辩 PPT | [`答辩PPT.pptx`](答辩PPT.pptx)，已有草稿，本轮未读取或修改 |
+| 01 | 代码仓库（含 README） | 本仓库含源码、环境要求、安装步骤和运行命令 |
+| 02 | 设计报告 | [`docs/设计报告.md`](docs/设计报告.md)，仓库内的 Markdown 版，提交用 PDF 为 `设计报告.pdf` |
+| 03 | 演示视频 | 提交用视频为 `KiCad演示视频.mp4`，随课程材料单独提交。仓库内提供[录制脚本](docs/演示视频脚本.md) |
+| 04 | 答辩 PPT | [`AI_Agent电路板设计_答辩PPT_最终版.pptx`](AI_Agent电路板设计_答辩PPT_最终版.pptx)，8 页最终版；讲稿见 [`docs/答辩讲稿.md`](docs/答辩讲稿.md) |
 
 过程材料：`docs/开发日志.md`（W1/W2/W3 全过程）、`docs/交接文档.md`（接手手册）、
 [`docs/项目现状与材料索引.md`](docs/项目现状与材料索引.md)（材料状态与仓库同步范围）、
@@ -69,7 +69,7 @@ ERC 检查原理图。PCB 样板另行运行 KiCad DRC、未布通检查和原�
 
 | 依赖 | 版本 | 说明 |
 | --- | --- | --- |
-| Python | 3.10+ | 开发时用 3.13.7 |
+| Python | 3.11+ | 工作台依赖 NiceGUI 4.1，本机使用 3.13.7 |
 | KiCad | **10.0**（含 `kicad-cli`） | 主验收版本 10.0.8，另有 KiCad 8.0.9 兼容记录 |
 | 操作系统 | Windows / macOS / Linux | 路径自动探测，见下 |
 
@@ -256,6 +256,20 @@ cp .env.example .env    # 然后填 LLM_API_KEY / LLM_BASE_URL / LLM_MODEL
 新增 Agent 能力时，在工具层注册固定工具，补充其提示词能力描述与结构化返回，再由界面展示结果；
 Arduino 最小系统仍是回归验收样例，而不是写死的 GUI 任务。
 
+### 多 Agent 设计协作挑战
+
+在发送框旁启用「多 Agent 协作生成」，或从已确认的本地需求直接运行固定示例：
+
+    .venv\Scripts\python.exe tests/manual_team_acceptance.py
+
+GUI 中的团队模式依次交接需求分析、常规 BOM 与连接设计、独立电路审查。审查发现遗漏时，设计 Agent 最多修订一次，再由审查 Agent 复核；原理图仍须通过项目的结构、断言、网表和 KiCad ERC 检查。每轮模型请求、原始回复、候选设计和 team-review.json 都保存在 out/runs/<运行编号>/，GUI 的「检查」页展示结论并提供记录下载。
+
+CLI 可直接对自然语言需求启用团队模式：
+
+    .venv\Scripts\python.exe agent.py design "设计需求" --team --provider openai
+
+该模式只将审查结果作为一次有上限的设计修订输入，不让审查 Agent 直接改写网表。离线验收固定使用 5V LED 电路，演示 220Ω 被审查发现违反 330Ω 要求、自动修订和复审通过。离线 fixture 只验证编排、保存和 KiCad 工具链，真实模型表现以其独立运行日志为准。
+
 GUI 复用 [NiceGUI](https://github.com/zauberzeug/nicegui)（MIT）；聊天布局参考其
 [AI chat example](https://github.com/zauberzeug/nicegui/blob/main/examples/chat_with_ai/main.py)。
 
@@ -357,11 +371,12 @@ kicad-agent/
 │   ├── 交接文档.md              # 接手必读：环境、用法、已知问题、下一步
 │   ├── 开发日志.md              # W1 环境搭建 + W2 工具调用 + W3 校验分层（全过程与踩坑）
 │   ├── 提示词与架构调研.md       # 同类项目调研（CircuitAgent 等）
-│   ├── 设计报告.md              # 阶段性初稿：需求 / 架构 / Prompt / 实验 / 失败案例
-│   ├── 演示视频脚本.md           # 演示准备材料，实际视频待录制
+│   ├── 设计报告.md              # 需求 / 架构 / Prompt / 实验 / 失败案例及验证边界
+│   ├── 答辩讲稿.md              # 配合答辩版 PPT 的约 5 分钟讲稿
+│   ├── 演示视频脚本.md           # 录制分镜与旁白参考
 │   ├── 项目现状与材料索引.md     # 中期材料索引、证据和同步范围
 │   └── 后续计划.md               # 接手步骤、优先级与验收条件
-├── 答辩PPT.pptx         # 已有阶段性草稿，后期再完善
+├── AI_Agent电路板设计_答辩PPT_最终版.pptx  # 8 页最终版
 ├── requirements.txt
 ├── .env.example        # LLM 配置模板
 └── out/                # 运行时生成物（已 gitignore）
@@ -467,7 +482,7 @@ KiCad 自带的 `bin/python.exe` 才**能** `import pcbnew`，PCB 相关必须�
 - [ ] 原理图排版优化（当前按功能块排布，标签密集处偏挤）
 - [ ] 12V / 大电流方案的器件选型（白名单放开后技术上已可行，未实测）
 
-课程报告已同步截至 12 月 9 日的结果。答辩 PPT 为草稿，真实 3–5 分钟录屏及最终课程提交仍待完成。
+设计与实验记录见报告。演示视频随课程材料单独提交。最终版 PPT 和讲稿位于 `AI_Agent电路板设计_答辩PPT_最终版.pptx` 与 `docs/答辩讲稿.md`。
 
 ---
 
@@ -514,7 +529,7 @@ LLM 来选，就只拿到"拓扑对了"这一项红利，仍要付"覆盖不到�
 | `spike_gen_sch.py` 的原理图生成主体逻辑 | 早期人工调试 + AI 协助 |
 | **v3 六个模块**（`pin_rules` / `coverage` / `assertions` / `erc` / `symbol_search` / `net_repair`） | AI 生成，人工审阅并逐项实测 |
 | 提示词 5 轮真机迭代（可见开发日志第 20 节） | 人机协作：AI 诊断并提改法，人决定方向 |
-| `docs/设计报告.md` / `答辩PPT.pptx` / `docs/演示视频脚本.md` | AI 起草，事实与数据经人工核对 |
+| `docs/设计报告.md` / `AI_Agent电路板设计_答辩PPT_最终版.pptx` / `docs/答辩讲稿.md` | AI 起草，事实与数据按开发日志及运行记录核对 |
 | 本 README | AI 起草，人工核对事实 |
 
 关键设计决策（为什么用 kiutils 而非官方 API、为什么坐标要取负、

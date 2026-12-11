@@ -152,6 +152,17 @@ def test_dangling_is_not_this_modules_job() -> None:
     check("缺失的 EN 不在这里报", not any("U1.3" in e for e in errors), str(errors))
 
 
+def test_unconnectable_pin_type() -> None:
+    pins = {"U1": {"7": pin("7", "NC", "no_connect")},
+            "K1": {"2": pin("2", "NC", "passive")},
+            "J1": {"3": pin("3", "~", "passive")}}
+    placement = {("U1", "7"): "NC", ("K1", "2"): "NC", ("J1", "3"): "NC"}
+    errors = check_pin_semantics(pins, placement)
+    check("禁止连接的引脚不可进入信号网", len(errors) == 1 and "U1.7" in errors[0], str(errors))
+    placement[("U1", "7")] = None
+    check("同名的常闭触点仍可接线", not check_pin_semantics(pins, placement))
+
+
 def main() -> int:
     test_name_classification()
     test_ground_pins_split()
@@ -160,6 +171,7 @@ def main() -> int:
     test_power_pin_on_ground()
     test_legal_design_not_flagged()
     test_dangling_is_not_this_modules_job()
+    test_unconnectable_pin_type()
     print("\n全部通过。")
     return 0
 

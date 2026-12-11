@@ -8,21 +8,59 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import agent
 import erc
+import generate
 import validate_design
-from pipeline import apply_revision, parse_connections
-from device_rules import check_reference_design, port_functions
+from pipeline import ConnectionTopologyError, apply_revision, parse_bom, parse_connections
+from device_rules import SRD_FORM_C_FOOTPRINT, check_component_selection, check_reference_design, port_functions
 from run_log import RunLog
 from symbol_lib import PinInfo
 from schema import Design
 
 
 class ConnectionTests(unittest.TestCase):
+    def test_preserves_singleton_error_context_and_normalizes_unambiguous_assertion(self):
+        payload = {"pin_nets": {"J1.1": "SOURCE", "R1.1": "SOURCE", "R1.2": "FILTER_OUT"}}
+        with self.assertRaisesRegex(ConnectionTopologyError, r"FILTER_OUT（R1\.2）"):
+            parse_connections(json.dumps(payload))
+        payload["pin_nets"]["C1.1"] = "FILTER_OUT"
+        payload["assertions"] = [{"kind": "not_in_net", "pins": ["R1.2"], "net": "SOURCE"}]
+        self.assertEqual(parse_connections(json.dumps(payload)).assertions,
+                         [{"kind": "not_in_net", "pin": "R1.2", "net": "SOURCE"}])
+        payload["assertions"][0]["pins"].append("C1.1")
+        self.assertNotIn("pin", parse_connections(json.dumps(payload)).assertions[0])
+
+    def test_connection_retry_replans_once_and_stays_within_original_budget(self):
+        issues = iter(["topology-a", "bad JSON", "topology-b", "topology-c", "topology-d"])
+        provider = SimpleNamespace(complete=lambda *a, **kw: next(issues))
+
+        def parse(raw):
+            if raw.startswith("topology-"):
+                raise ConnectionTopologyError(raw)
+            raise ValueError(raw)
+
+        replan = Mock(return_value=("new system", "new BOM", parse))
+        with patch.object(agent, "print", create=True), self.assertRaises(agent.GenerationFailure) as failure:
+            agent.call_with_retry(provider, "connections", "system", "old BOM", parse,
+                                  replan_bom=replan)
+        replan.assert_called_once_with(("topology-a", "topology-b"))
+        self.assertEqual([issue["attempt"] for issue in failure.exception.details["issues"]], [1, 2, 3, 4, 5])
+    def test_bom_accepts_component_lists_and_rejects_unrelated_arrays(self):
+        resistor = {"ref": "R1", "lib": "Device", "symbol": "R", "value": "10k",
+                    "footprint": "Resistor_SMD:R_0603_1608Metric"}
+        bom = {"bom": [resistor]}
+        for response in (bom, [bom], [resistor], {**bom, "pin_nets": {"R1.1": "VCC"}, "no_connect": ["R1.1"]}):
+            self.assertEqual(parse_bom(json.dumps(response)), parse_bom(json.dumps(bom)))
+        for response in ([], [bom, bom], [resistor, {"pin_nets": {}}], [{"id": "REQ-1"}],
+                         {"pin_nets": {}}, {**bom, "action": "check"}, [resistor, resistor]):
+            with self.subTest(response=response), self.assertRaises(ValueError):
+                parse_bom(json.dumps(response))
+
     def test_full_design_with_explicit_circuit_blocks_validates(self):
         # 两个基类曾使用同名的字段/模型校验方法，完整 JSON 显式带 circuit_blocks 时会崩溃。
         fixture = Path(__file__).resolve().parent.parent / "fixtures/revise.json"
@@ -42,6 +80,8 @@ class ConnectionTests(unittest.TestCase):
     def test_duplicate_pin_key_cannot_be_overwritten(self):
         with self.assertRaisesRegex(ValueError, "JSON 键重复"):
             parse_connections('{"pin_nets":{"U1.7":"+5V","U1.7":"GND"}}')
+        with self.assertRaisesRegex(ValueError, "多个 JSON 值"):
+            parse_connections('{"pin_nets":{"J1.1":"IN","R1.1":"IN"}}\n{"pin_nets":{}}')
 
     def test_single_wrapped_connection_only(self):
         mapped = {"pin_nets": {"J1.1": "IN", "R1.1": "IN"}}
@@ -49,6 +89,21 @@ class ConnectionTests(unittest.TestCase):
         for reply in ([mapped, mapped], [{"bom": []}], {**mapped, "bom": []}):
             with self.subTest(reply=reply), self.assertRaises(ValueError):
                 parse_connections(json.dumps(reply))
+
+    def test_connection_envelopes_still_validate_the_inner_payload(self):
+        for mapped in ({"pin_nets": {"J1.1": "IN", "R1.1": "IN"}},
+                       {"nets": [{"name": "OUT", "nodes": ["U1.1", "C1.1"]}]}):
+            serialized = json.dumps(mapped)
+            expected = parse_connections(serialized)
+            for wrapper in ({"text": serialized},
+                            {"id": "call_1", "type": "function",
+                             "function": {"name": "unconfigured", "arguments": serialized}}):
+                self.assertEqual(parse_connections(json.dumps([wrapper])), expected)
+        for serialized in ('{"pin_nets":{"J1.1":"IN","J1.1":"OUT"}}',
+                           '{"command":"unrelated"}', '[{"pin_nets":{}}]',
+                           '{"pin_nets":{"J99.1":"OUT"}}'):
+            with self.subTest(serialized=serialized), self.assertRaises(ValueError):
+                parse_connections(json.dumps([{"text": serialized}]))
 
     def test_conflicts_and_unknown_pins_are_not_discarded(self):
         payloads = [
@@ -63,6 +118,92 @@ class ConnectionTests(unittest.TestCase):
 
 
 class RevisionTests(unittest.TestCase):
+    def test_operation_lists_add_and_wire_a_component_using_the_same_patch(self):
+        original = {
+            "bom": [{"ref": "R1", "lib": "Device", "symbol": "R", "value": "1k"}],
+            "nets": [{"name": "SIG", "nodes": ["R1.1", "R1.2"]}],
+            "blocks": {"filter": ["R1"]},
+        }
+        fields = {"lib": "Device", "symbol": "C", "value": "100nF",
+                  "footprint": "Capacitor_SMD:C_0603_1608Metric"}
+        expected = {"components": {"C1": fields}, "pin_nets": {"C1.1": "SIG", "C1.2": None},
+                    "blocks": {"filter": ["R1", "C1"]}}
+        semantic = [
+            {"op": "add_component", "ref": "C1", **fields, "block": "filter"},
+            {"op": "connect_pin", "pin": "C1.1", "net": "SIG"},
+            {"op": "connect", "ref": "C1", "pin": "2", "net": None},
+        ]
+        path_edits = [
+            {"op": "add", "path": "/components/C1", "value": fields},
+            {"op": "add", "path": "/pin_nets/C1.1", "value": "SIG"},
+            {"op": "add", "path": "/pin_nets/C1.2", "value": None},
+            {"op": "add", "path": "/blocks/filter/-", "value": "C1"},
+        ]
+        with patch("pipeline.load_symbol"), patch("pipeline.symbol_pins", return_value={"1": "~", "2": "~"}):
+            target = apply_revision(original, json.dumps(expected))
+            for reply in (semantic, path_edits):
+                self.assertEqual(apply_revision(original, json.dumps(reply)), target)
+                for invalid in (reply[:-2], [*reply, reply[1]], [*reply, {"op": "remove", "path": "/nets"}]):
+                    with self.assertRaises(ValueError):
+                        apply_revision(original, json.dumps(invalid))
+        self.assertEqual(original["blocks"], {"filter": ["R1"]})
+
+    def test_captured_revision_shapes_still_use_the_component_patch(self):
+        original = {"bom": [{"ref": "R1", "lib": "Device", "symbol": "R", "value": "1k"}], "nets": []}
+        entry = {"ref": "R1", "lib": "Device", "symbol": "R", "value": "4.7k"}
+        replacement = {"op": "replace", "path": "/bom/0/value", "value": "4.7k"}
+        set_operation = {"op": "set", "ref": "R1", "field": "value", "value": "4.7k"}
+        for reply in ([entry], [replacement], [set_operation],
+                      [{"components": {"R1": {"value": "4.7k"}}}]):
+            with self.subTest(reply=reply):
+                self.assertEqual(apply_revision(original, json.dumps(reply)).bom[0].value, "4.7k")
+        for reply in ([entry, entry], [replacement, replacement], [set_operation, set_operation],
+                      [{**set_operation, "ref": "R99"}], [{**set_operation, "field": "invalid"}],
+                      [{**entry, "symbol": "C"}],
+                      [{"id": "REQ-1", "requirement": "5V", "acceptance": "read BOM"}]):
+            with self.subTest(reply=reply), self.assertRaises(ValueError):
+                apply_revision(original, json.dumps(reply))
+
+    def test_complete_component_snapshot_is_normalized_and_checked(self):
+        original = {
+            "bom": [
+                {"ref": "J1", "lib": "Connector_Generic", "symbol": "Conn_01x02",
+                 "value": "Power", "footprint": "Connector:Header", "rotation": 0},
+                {"ref": "R1", "lib": "Device", "symbol": "R", "value": "1k",
+                 "footprint": "Resistor:R", "rotation": 0},
+            ],
+            "nets": [{"name": "+5V", "nodes": ["J1.1", "R1.1"]},
+                     {"name": "GND", "nodes": ["J1.2", "R1.2"]}],
+        }
+        snapshot = [
+            {"ref": "R1", "lib_id": "Device:R", "value": "4.7k",
+             "footprint": "Resistor:R", "rotation": 0,
+             "pins": {"1": {"net": "+5V"}, "2": {"net": "GND"}}},
+            {"ref": "C1", "lib_id": "Device:C", "value": "100nF",
+             "footprint": "Capacitor:C", "rotation": 0,
+             "pins": {"1": {"net": "+5V"}, "2": {"net": "GND"}}},
+        ]
+        with patch("pipeline.load_symbol"), patch("pipeline.symbol_pins", return_value={"1": "~", "2": "~"}):
+            updated = apply_revision(original, json.dumps(snapshot))
+        self.assertEqual({part.ref for part in updated.bom}, {"J1", "R1", "C1"})
+        self.assertEqual(next(part.value for part in updated.bom if part.ref == "R1"), "4.7k")
+        self.assertEqual({node for net in updated.nets for node in net.nodes},
+                         {"J1.1", "J1.2", "R1.1", "R1.2", "C1.1", "C1.2"})
+
+    def test_srd_footprint_requires_matching_symbol_pin_numbers(self):
+        part = {"ref": "K1", "lib": "Relay", "symbol": "Relay_SPDT", "footprint": SRD_FORM_C_FOOTPRINT}
+        self.assertIn("SANYOU_SRD_Form_C", check_component_selection([part])[0])
+        self.assertEqual(check_component_selection([{**part, "symbol": "SANYOU_SRD_Form_C"}]), [])
+
+    def test_srd_bom_normalizes_captured_missing_footprint_before_connecting(self):
+        part = {"ref": "K1", "lib": "Relay", "symbol": "Relay_SPDT", "value": "SRD-05VDC-SL-C",
+                "footprint": "Relay_THT:Relay_SPDT_Songle_SRD"}
+        with patch("agent.load_symbol") as lookup:
+            relay = agent.parse_bom_checked(json.dumps({"bom": [part]})).bom[0]
+        lookup.assert_called_once_with("Relay", "SANYOU_SRD_Form_C")
+        self.assertEqual(relay.footprint, SRD_FORM_C_FOOTPRINT)
+        self.assertEqual(relay.value, part["value"])
+
     def test_replacing_connector_removes_obsolete_pin_and_preserves_other_nets(self):
         original = {
             "bom": [{"ref": "J1", "lib": "Connector_Generic", "symbol": "Conn_01x03"},
@@ -94,6 +235,13 @@ class RevisionTests(unittest.TestCase):
             updated = apply_revision(design, json.dumps(addition))
             self.assertIn("C99.1", {node for net in updated.nets for node in net.nodes})
             self.assertIn("C99", {item.ref for item in updated.bom})
+            row = {"ref": "C99", **addition["components"]["C99"]}
+            wrapped = {**row, "pins": {"1": {"net": "+5V"}, "2": {"net": "GND"}}}
+            self.assertEqual(apply_revision(design, json.dumps([wrapped])), updated)
+            with self.assertRaisesRegex(ValueError, "新增器件 C99 缺少接线"):
+                apply_revision(design, json.dumps([row]))
+            with self.assertRaisesRegex(ValueError, "新增器件必须显式连接"):
+                apply_revision(design, json.dumps([{**row, "pins": {"1": {"net": "+5V"}}}]))
 
 
 class ErcTests(unittest.TestCase):
@@ -142,6 +290,51 @@ class ErcTests(unittest.TestCase):
             with self.assertRaises(erc.ErcExecutionError):
                 agent.call_with_retry(provider, "revise", "system", "request", agent.parse_design)
             self.assertEqual(tool.call_count, 1)
+
+    def test_candidate_netlist_mismatch_reaches_retry_before_delivery(self):
+        fixture = Path(__file__).resolve().parent.parent / "fixtures/revise.json"
+        replies = []
+        provider = SimpleNamespace(complete=lambda system, user, **kw:
+                                   replies.append(user) or fixture.read_text(encoding="utf-8"))
+        with patch.object(agent, "check_design", return_value=([], [], {})), \
+                patch.object(agent, "check_assertions", return_value=[]), \
+                patch.object(erc, "erc_for_design", side_effect=[generate.NetlistMismatch("网表缺少 R1.1"), []]) as tool:
+            design = agent.call_with_retry(provider, "revise", "system", "request", agent.parse_design)
+        self.assertTrue(design.bom)
+        self.assertIn("网表缺少 R1.1", replies[1])
+        self.assertTrue(all(call.kwargs["verify_connectivity"] for call in tool.call_args_list))
+
+    def test_netlist_export_cannot_reuse_a_stale_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            schematic = Path(directory) / "test.kicad_sch"
+            netlist = schematic.with_suffix(".net")
+            netlist.write_text("(export (nets))", encoding="utf-8")
+            with patch.object(generate, "kicad_cli", return_value=Path("kicad-cli")), \
+                    patch.object(generate.subprocess, "run", return_value=SimpleNamespace(returncode=0, stderr="", stdout="")), \
+                    self.assertRaises(generate.NetlistExecutionError):
+                generate.verify_schematic_connectivity({"nets": []}, schematic, netlist)
+            self.assertEqual(netlist.read_text(encoding="utf-8"), "(export (nets))")
+
+    def test_final_erc_failure_preserves_previous_output_files(self):
+        fixture = Path(__file__).resolve().parent.parent / "fixtures/revise.json"
+        design = Design.model_validate_json(fixture.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = RunLog("design", "test", SimpleNamespace(name="fixture"), root=root)
+            previous = [root / name for name in ("saved.json", "saved.kicad_sch", "saved.net")]
+            for path in previous:
+                path.write_text("previous", encoding="utf-8")
+
+            def generate_candidate(_, path):
+                path.write_text("new schematic", encoding="utf-8")
+                path.with_suffix(".net").write_text("new netlist", encoding="utf-8")
+
+            with patch.object(validate_design, "validate", return_value=0), \
+                    patch.object(agent, "generate_schematic", side_effect=generate_candidate), \
+                    patch.object(erc, "run_erc", return_value=["电源冲突"]):
+                self.assertEqual(agent._finish(design, previous[0], previous[1], run=run, use_erc=True), 1)
+            self.assertEqual([path.read_text(encoding="utf-8") for path in previous], ["previous"] * 3)
+            self.assertTrue((run.path / "design.kicad_sch").is_file())
 
     def test_erc_unavailable_requires_explicit_skip(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -119,8 +119,10 @@ def run_erc(sch_path: str | Path, *, report_path: Path | None = None) -> list[st
     return out
 
 
-def erc_for_design(design: dict, *, report_path: Path | None = None) -> list[str]:
-    """把设计写成临时原理图并跑 ERC。返回 error 级违规列表（空 = 通过）。"""
+def erc_for_design(design: dict, *, report_path: Path | None = None,
+                   verify_connectivity: bool = False) -> list[str]:
+    """对同一张候选原理图运行 ERC，并可同时核对导出网表。"""
+    from generate import verify_schematic_connectivity
     from sch_writer import build_schematic
 
     with tempfile.TemporaryDirectory(prefix="kicad_erc_design_") as tmp:
@@ -130,4 +132,8 @@ def erc_for_design(design: dict, *, report_path: Path | None = None) -> list[str
             raise ErcExecutionError(f"ERC 原理图生成失败: {exc}") from exc
         path = Path(tmp) / "erc_input.kicad_sch"
         path.write_text(sch.to_sexpr(), encoding="utf-8")
-        return run_erc(path, report_path=report_path)
+        violations = run_erc(path, report_path=report_path)
+        if verify_connectivity and not violations:
+            netlist = report_path.with_suffix(".net") if report_path else path.with_suffix(".net")
+            verify_schematic_connectivity(design, path, netlist)
+        return violations
